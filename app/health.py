@@ -10,9 +10,11 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 
 from app.api import ApiError, build_router, install_error_handlers
@@ -25,6 +27,20 @@ from app.state import State
 CHINA_TZ = timezone(timedelta(hours=8))
 
 APP_VERSION = "0.2.0"
+
+# 头像文件名白名单：只允许单层文件名，不能带 `/`、`\`、`:`；
+# 下面还会单独拒绝 `.`/`..`，并校验解析后的路径确实在 avatars 目录里。
+_AVATAR_NAME_RE = re.compile(r"[A-Za-z0-9_.-]+")
+
+_AVATAR_MEDIA_TYPES = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".ico": "image/x-icon",
+    ".svg": "image/svg+xml",
+}
 
 
 def _now_iso() -> str:
@@ -105,5 +121,43 @@ def create_app(
             "version": APP_VERSION,
             "time": _now_iso(),
         }
+
+    @app.get("/avatars/{filename}")
+    def avatar(filename: str) -> FileResponse:
+        """账号头像（公开可读，不鉴权）。
+
+        ## 为什么要自己校验文件名
+
+        `FileResponse` 会原样打开路径。只要文件名里能混进斜杠、反斜杠或 `..`，
+        请求 `/avatars/..%2F..%2Fconfig.toml` 就可能读到 `data/avatars/` 之外。
+        这里做三层防护：
+
+        1. 正则只允许 `[A-Za-z0-9_.-]+`（没有分隔符）；
+        2. 单独拒绝 `.` 和 `..`（它们能通过上面的正则）；
+        3. `resolve()` 后确认父目录就是 `data/avatars/`。
+
+        头像都是脚本一次性抓到本地的，客户端直接拼 `api_base + avatar_url`。
+        """
+
+        if (
+            not _AVATAR_NAME_RE.fullmatch(filename)
+            or filename in {".", ".."}
+        ):
+            raise HTTPException(404, "not found")
+
+        avatars_dir = Path(config.paths.data_dir) / "avatars"
+        path = avatars_dir / filename
+        try:
+            resolved = path.resolve()
+            # 第 3 层：即使上面的规则被绕过，也不允许逃出 avatars 目录
+            if resolved.parent != avatars_dir.resolve() or not resolved.is_file():
+                raise HTTPException(404, "not found")
+        except OSError:
+            raise HTTPException(404, "not found")
+
+        return FileResponse(
+            str(resolved),
+            media_type=_AVATAR_MEDIA_TYPES.get(resolved.suffix.lower()),
+        )
 
     return app
