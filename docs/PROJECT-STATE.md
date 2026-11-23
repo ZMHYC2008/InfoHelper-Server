@@ -173,13 +173,13 @@ item 结构（`/v1/posts`）：
   natapp `http://j33634bb.natappfree.cc` 在线。
 - **微信登录态已恢复**（用户扫码）；风控门闩仍暂停到 2026-11-24 03:11，
   期间同步/补全都 409，确认恢复后 `--resume` 或控制台解除。
-- **URL 修复**：`normalize_wechat_url` 只去 fragment，保留 `chksm` 等参数
-  （删参数会让微信返回“参数错误/JS 挑战页”，实测原始 4 MB 正文 vs 归一化 18 KB）。
-  `tools/repair_urls.py` 从 wechrss 旧库回填 23 条；微信 229 篇里目前 13 篇带
-  `chksm`，其余旧 URL 旧库没有原始值，等恢复后用 `review_single` 重抓。
-- **账号头像**：官网 3 个已抓（`data/avatars/site_*.png|ico`）；微信 8 个
-  走文章页方案，当前全部 `blocked`（重定向 `wappoc_appmsgcaptcha`），
-  恢复后重跑 `python tools/fetch_avatars.py --wechat`。
+- **URL 修复**：`normalize_wechat_url` 只去 fragment；长链缺 `chksm` 时补 `chksm=0`
+  （实测值不校验：`0`/`deadbeef` 都能打开 3.8 MB 正文；缺失会被 302 到验证页）。
+  `tools/repair_urls.py` 回填旧库 23 条 + 补齐 169 条，微信 229 篇现在全部带
+  `chksm`。
+- **账号头像**：**30 个账号全部有头像**（22 官网 + 8 微信），本地缓存在
+  `data/avatars/`，DB/API 只存相对 URL；微信从文章页 `round_head_img` 提取，
+  官网从 favicon（19 个学院 + 3 个校级，其他域名 404 时走首页 `<link rel=icon>`）。
 - **控制台**（`http://127.0.0.1:8001/`）：总览 / 账号 / 文章 / 抓取与登录 /
   设置 / 请求治理 / 日志 / 配置；全局周期与禁止时段在「设置」，
   每号周期/时段/下次抓取在「账号」；说明见
