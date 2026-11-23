@@ -1,6 +1,8 @@
 """SQLite 旧库迁移回归测试。"""
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from threading import Barrier
 
 import pytest
 
@@ -49,3 +51,29 @@ def test_legacy_migration_preserves_feed_high_water_mark(tmp_path, keep_event):
         assert db.get_article(conn, "site:jwc:a1")["published_at"] == now
         db.upsert_article(conn, "site", "jwc", "a2", {}, now)
         assert db.max_feed_seq(conn, "site", "jwc") == 101
+
+
+@pytest.mark.parametrize("entity", ["account", "article"])
+def test_concurrent_duplicate_writers_create_only_once(tmp_path, entity):
+    path = tmp_path / "info.db"
+    db.init_db(path)
+    now = "2026-11-20T00:00:00+08:00"
+    if entity == "article":
+        with closing(db.connect(path)) as conn, conn:
+            db.upsert_account(conn, "site", "jwc", "JWC", now)
+    ready = Barrier(2, timeout=5)
+
+    def write_once():
+        with closing(db.connect(path)) as conn, conn:
+            ready.wait()
+            if entity == "account":
+                return db.upsert_account(conn, "site", "jwc", "JWC", now)
+            _, kind = db.upsert_article(conn, "site", "jwc", "a1", {}, now)
+            return kind == "new"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = [pool.submit(write_once) for _ in range(2)]
+        assert sorted(result.result() for result in results) == [False, True]
+    with closing(db.connect(path)) as conn:
+        assert db.count_rows(conn, "account") == 1
+        assert db.count_rows(conn, "feed") == (1 if entity == "article" else 0)

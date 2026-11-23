@@ -257,27 +257,21 @@ def upsert_account(
 ) -> bool:
     """返回是否新建。名称变化只更新展示名；重新出现时恢复 active=1。"""
 
-    row = conn.execute(
-        "SELECT display_name, active FROM account "
-        "WHERE channel = ? AND account_key = ?",
-        (channel, account_key),
-    ).fetchone()
-
-    if row is not None:
-        if row["display_name"] != display_name or not row["active"]:
-            conn.execute(
-                "UPDATE account SET display_name = ?, active = 1 "
-                "WHERE channel = ? AND account_key = ?",
-                (display_name, channel, account_key),
-            )
-        return False
-
-    conn.execute(
+    inserted = conn.execute(
         "INSERT INTO account (channel, account_key, display_name, created_at) "
-        "VALUES (?, ?, ?, ?)",
+        "VALUES (?, ?, ?, ?) ON CONFLICT(channel, account_key) DO NOTHING",
         (channel, account_key, display_name, now),
     )
-    return True
+    if inserted.rowcount:
+        return True
+
+    # INSERT 已拿到写锁；更新和是否新建的判定在同一事务里。
+    conn.execute(
+        "UPDATE account SET display_name = ?, active = 1 "
+        "WHERE channel = ? AND account_key = ? AND (display_name <> ? OR active = 0)",
+        (display_name, channel, account_key, display_name),
+    )
+    return False
 
 
 def _insert_feed(
@@ -310,18 +304,13 @@ def upsert_article(
     """
 
     key = article_key(channel, account_key, dedupe_key)
-    exists = conn.execute(
-        "SELECT 1 FROM article WHERE article_key = ?", (key,)
-    ).fetchone()
-    if exists is not None:
-        return key, ""
-
     published_at = fields.get("published_at") or now
-    conn.execute(
+    inserted = conn.execute(
         "INSERT INTO article ("
         "article_key, channel, account_key, dedupe_key, url, url_status, "
         "title, summary, summary_status, cover_url, published_at, first_seen_at"
-        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT(article_key) DO NOTHING",
         (
             key,
             channel,
@@ -338,6 +327,8 @@ def upsert_article(
             now,
         ),
     )
+    if not inserted.rowcount:
+        return key, ""
     _insert_feed(conn, key, "new", now)
     return key, "new"
 
