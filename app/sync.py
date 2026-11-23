@@ -94,11 +94,19 @@ def _make_client(
     record=None,
 ) -> WeReadMobileClient:
     record = record or store.get_record()
+    # 关键：eink 画像必须带 baseapi/appver/... 等版本头，
+    # 否则 /mp/chapters 直接返回 401（wechrss 的 _client_for 也是这么做的）。
+    version_headers = (
+        WeReadAuthClient.version_headers()
+        if record.profile.startswith("eink")
+        else None
+    )
     return WeReadMobileClient(
         record.accessToken,
         record.vid,
         timeout=config.wechrss.timeout_seconds,
         limiter=shared_limiter(config),
+        version_headers=version_headers,
     )
 
 

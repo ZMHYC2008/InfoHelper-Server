@@ -201,11 +201,21 @@ wechrss 4.2.0 是完整 Flask 应用（Web UI + Scheduler + RSS/webhook/OPML/过
 4. 子进程日志（`sync.log` / `hdusite.log`）仍是 GBK；`supervisor.log` 是 UTF-8。
 5. 微信登录态失效，需要扫码（`app.sync --login`）。
 
+## 8.5 浏览器控制台（2026-11-23 完成）
+
+- 启动：`python -m app.admin.server` → <http://127.0.0.1:8001/>，只绑回环。
+- supervisor 会自动拉起（日志 `logs/admin.log`）。
+- 后端 `app/admin/server.py`；前端 `web/index.html` + `app.js` + `style.css`
+  （原生 JS、无构建、无 CDN）。
+- 页面：总览 / 文章（单条「补全」）/ 账号 / 抓取与扫码登录 / 请求治理 / 日志 / 配置。
+- 补全：微信走 `get_review_single`，官网抓一次正文；只填空、不发 feed 事件。
+
 ## 9. 常用命令
 
 ```powershell
-.\.venv\Scripts\python run.py                    # 完整启动
+.\.venv\Scripts\python run.py                    # 完整启动（含控制台）
 .\.venv\Scripts\python -m app.server             # 只启动 HTTP
+.\.venv\Scripts\python -m app.admin.server       # 只启动控制台（8001）
 .\.venv\Scripts\python -m app.sync --login       # 扫码登录（二维码 → data/login-qr.png）
 .\.venv\Scripts\python -m app.sync --once        # 同步所有微信账号
 .\.venv\Scripts\python -m app.sync --once --book MP_WXS_3073501248
@@ -216,11 +226,9 @@ wechrss 4.2.0 是完整 Flask 应用（Web UI + Scheduler + RSS/webhook/OPML/过
 
 ## 10. 下一步
 
-1. 测试适配收尾（`pytest` 全绿）。
-2. 浏览器控制台（阶段 2/3）：8001 端口、只绑回环；总览/文章/来源/抓取/登录/请求/日志。
-   手动补全按钮走控制台，不恢复自动 worker。
-3. 客户端字段对齐：`id` + `source`，本地主键从 `(accountKey, reviewId)` 改为 `id`。
-4. 验证通过后删除 `external/wechrss`，清理 `[wechrss]` 冗余配置字段。
+1. 控制台浏览器验收（总览/文章/补全/登录/同步/请求/日志）。
+2. 客户端字段对齐：`id` + `source`，本地主键从 `(accountKey, reviewId)` 改为 `id`。
+3. 验证通过后删除 `external/wechrss`，清理 `[wechrss]` 冗余配置字段。
 
 ## 11. 安全边界（演示项目）
 

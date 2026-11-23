@@ -151,6 +151,11 @@ class Supervisor:
         self.site_log: BinaryIO | None = None
         self.site_monitor: asyncio.Task | None = None
 
+        # 浏览器控制台（只绑回环）
+        self.admin_proc: asyncio.subprocess.Process | None = None
+        self.admin_log: BinaryIO | None = None
+        self.admin_monitor: asyncio.Task | None = None
+
         # AI 标注**不在服务端做** —— 用用户自己的 DeepSeek key 在客户端跑。
         # 服务端只提供文章来源与告知。见 docs/architecture-correction.md。
 
@@ -181,6 +186,12 @@ class Supervisor:
             self.server_monitor = asyncio.create_task(
                 self._monitor_server(), name="server-monitor"
             )
+
+            await self._start_admin()
+            self.admin_monitor = asyncio.create_task(
+                self._monitor_admin(), name="admin-monitor"
+            )
+
             await self._run_natapp_forever()
         finally:
             await self._stop_children()
@@ -236,7 +247,7 @@ class Supervisor:
 
         ## 为什么独立成一个进程
 
-        它和 wechrss 的入库 worker 完全独立：数据源不同（HTTP vs 本地 SQLite）、
+        它和微信同步 worker 完全独立：数据源不同（HTTP vs 微信读书接口）、
         失败模式不同（官网挂了不影响微信）。合成一个进程的话，
         一边出问题会拖死另一边。
 
@@ -306,6 +317,57 @@ class Supervisor:
                 return
 
             await self._start_site()
+
+    async def _start_admin(self) -> None:
+        """启动本机浏览器控制台（只绑回环，不经过 natapp）。"""
+
+        if not self.config.admin.enabled:
+            logger.info("[admin].enabled = false，跳过控制台")
+            return
+
+        log_dir = self.config.paths.log_dir
+        log_dir.mkdir(parents=True, exist_ok=True)
+
+        if self.admin_log is not None:
+            self.admin_log.close()
+
+        self.admin_log = open(log_dir / "admin.log", "ab", buffering=0)
+        cmd = [
+            sys.executable,
+            "-m",
+            "app.admin.server",
+            "--config",
+            str(self.config_path),
+        ]
+        logger.info("启动控制台：%s", " ".join(cmd))
+
+        try:
+            self.admin_proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                cwd=str(PROJECT_ROOT),
+                stdout=self.admin_log,
+                stderr=asyncio.subprocess.STDOUT,
+            )
+        except (FileNotFoundError, OSError) as exc:
+            logger.error("无法启动控制台：%s", exc)
+            self.admin_proc = None
+
+    async def _monitor_admin(self) -> None:
+        while not self.shutdown_event.is_set():
+            proc = self.admin_proc
+            if proc is None:
+                return
+
+            code = await proc.wait()
+            if self.shutdown_event.is_set():
+                return
+
+            logger.error("控制台退出（code=%s），5 秒后重启", code)
+            await asyncio.sleep(5)
+            if self.shutdown_event.is_set():
+                return
+
+            await self._start_admin()
 
     async def _start_server(self) -> None:
         cmd = [
@@ -557,6 +619,7 @@ class Supervisor:
             self.server_monitor,
             self.ingest_monitor,
             self.site_monitor,
+            self.admin_monitor,
         ):
             if task is not None and not task.done():
                 task.cancel()
@@ -566,6 +629,7 @@ class Supervisor:
             ("server", self.server_proc),
             ("sync", self.ingest_proc),
             ("hdusite", self.site_proc),
+            ("admin", self.admin_proc),
         ):
             if proc is None or proc.returncode is not None:
                 continue
@@ -584,3 +648,7 @@ class Supervisor:
         if self.site_log is not None:
             self.site_log.close()
             self.site_log = None
+
+        if self.admin_log is not None:
+            self.admin_log.close()
+            self.admin_log = None

@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>InfoHelper 控制台</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header>
+  <h1>InfoHelper 控制台</h1>
+  <div class="small">仅本机 127.0.0.1 · 不经过 natapp</div>
+</header>
+
+<nav>
+  <button data-view="status" class="active">总览</button>
+  <button data-view="posts">文章</button>
+  <button data-view="accounts">账号</button>
+  <button data-view="sync">抓取 / 登录</button>
+  <button data-view="requests">请求治理</button>
+  <button data-view="logs">日志</button>
+  <button data-view="config">配置</button>
+</nav>
+
+<main>
+  <!-- 总览 -->
+  <section id="view-status" class="active">
+    <div class="grid" id="status-cards"></div>
+    <div class="card" style="margin-top:12px">
+      <div class="label">微信账号状态</div>
+      <div id="status-issue" class="value" style="font-size:16px"></div>
+      <div id="status-cred" class="small" style="margin-top:6px"></div>
+    </div>
+    <div class="toolbar">
+      <button class="primary" onclick="refreshStatus()">刷新</button>
+    </div>
+  </section>
+
+  <!-- 文章 -->
+  <section id="view-posts">
+    <div class="toolbar">
+      <select id="post-channel">
+        <option value="">全部渠道</option>
+        <option value="wechat">微信</option>
+        <option value="site">官网</option>
+      </select>
+      <input id="post-account" placeholder="account_key（可选）" size="18">
+      <input id="post-search" placeholder="搜索标题" size="18">
+      <button class="primary" onclick="loadPosts()">查询</button>
+      <span class="small" id="post-count"></span>
+    </div>
+    <table>
+      <thead>
+      <tr><th>标题</th><th>来源</th><th>时间</th><th>摘要</th><th>状态</th><th></th></tr>
+      </thead>
+      <tbody id="post-rows"></tbody>
+    </table>
+  </section>
+
+  <!-- 账号 -->
+  <section id="view-accounts">
+    <div class="toolbar">
+      <input id="acc-link" placeholder="文章链接（可选）" size="30">
+      <input id="acc-book" placeholder="或 book_id（MP_WXS_...）" size="20">
+      <input id="acc-name" placeholder="名称（可选）" size="14">
+      <button class="primary" onclick="addAccount()">添加</button>
+    </div>
+    <table>
+      <thead><tr><th>渠道</th><th>account_key</th><th>名称</th><th>状态</th><th>文章数</th></tr></thead>
+      <tbody id="account-rows"></tbody>
+    </table>
+  </section>
+
+  <!-- 抓取 / 登录 -->
+  <section id="view-sync">
+    <div class="grid">
+      <div class="card">
+        <div class="label">微信登录</div>
+        <div id="login-state" class="small"></div>
+        <img id="login-qr" alt="二维码" style="display:none">
+        <div class="toolbar">
+          <button class="primary" onclick="startLogin()">扫码登录</button>
+          <button class="ghost" onclick="cancelLogin()">取消</button>
+        </div>
+      </div>
+      <div class="card">
+        <div class="label">同步</div>
+        <div class="toolbar">
+          <input id="sync-book" placeholder="book_id（留空=全部）" size="22">
+          <button class="primary" onclick="triggerSync()">立即同步</button>
+        </div>
+        <pre id="sync-result" class="log" style="max-height:240px;display:none"></pre>
+      </div>
+    </div>
+  </section>
+
+  <!-- 请求治理 -->
+  <section id="view-requests">
+    <div class="toolbar">
+      <input id="req-hours" type="number" value="24" min="1" max="720" style="width:80px"> 小时
+      <button class="primary" onclick="loadRequests()">查询</button>
+      <span class="spacer"></span>
+      <input id="ban-ip" placeholder="IP" size="16">
+      <input id="ban-seconds" type="number" value="3600" style="width:90px"> 秒
+      <button class="danger" onclick="addBan()">封禁</button>
+    </div>
+    <div class="grid" id="request-cards"></div>
+    <h3 style="font-size:14px">封禁列表</h3>
+    <table>
+      <thead><tr><th>IP</th><th>原因</th><th>到期</th><th></th></tr></thead>
+      <tbody id="ban-rows"></tbody>
+    </table>
+  </section>
+
+  <!-- 日志 -->
+  <section id="view-logs">
+    <div class="toolbar">
+      <select id="log-name">
+        <option value="supervisor">supervisor</option>
+        <option value="sync">sync</option>
+        <option value="hdusite">hdusite</option>
+        <option value="server">server</option>
+        <option value="admin">admin</option>
+      </select>
+      <input id="log-lines" type="number" value="200" style="width:90px"> 行
+      <button class="primary" onclick="loadLogs()">刷新</button>
+    </div>
+    <pre id="log-output" class="log"></pre>
+  </section>
+
+  <!-- 配置 -->
+  <section id="view-config">
+    <div class="toolbar"><button class="primary" onclick="loadConfig()">刷新</button></div>
+    <pre id="config-output" class="log"></pre>
+  </section>
+</main>
+
+<script src="/app.js"></script>
+</body>
+</html>

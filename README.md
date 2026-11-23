@@ -219,6 +219,19 @@ log_retention_days = 30
 .\.venv\Scripts\python tools\request_stats.py prune --days 30
 ```
 
+## 浏览器控制台
+
+本机管理界面（只绑 `127.0.0.1`，不经过 natapp）：
+
+```powershell
+.\.venv\Scripts\python -m app.admin.server
+```
+
+打开 <http://127.0.0.1:8001/>。`run.py` 的 supervisor 会自动拉起，日志 `logs/admin.log`。
+
+页面：总览、文章（单条补全）、账号、抓取与扫码登录、请求治理、日志、配置。
+前端是原生 JS（`web/`），无构建、无 CDN。
+
 ## 个人网站
 
 根路径 `/` 可以挂一个单文件个人网站，和 `/healthz`、`/v1` 共存：
@@ -281,7 +294,10 @@ local-server/
 │   ├── security.py       # 请求日志、限流、封禁
 │   ├── health.py         # FastAPI 应用、/healthz
 │   ├── server.py         # 只启动 HTTP 服务
+│   ├── admin/            # 浏览器控制台（8001，只绑回环）
+│   │   └── server.py     # 控制台 API + 静态文件
 │   └── supervisor.py     # 启动、解析、校验、发布、清理
+├── web/                  # 控制台前端（index.html / app.js / style.css）
 ├── client/
 │   ├── resolver.py       # 示例客户端：Gitee → 解密 → /healthz
 │   └── terminal.py       # 示例终端：latest / 增量轮询
@@ -401,7 +417,7 @@ access_token = "你的 Gitee token"
 .\.venv\Scripts\python -m pytest
 ```
 
-当前 201 个测试全部通过（2026-11-23 内化后；新增 `test_sync` / `test_wechat` 后会更多）。
+当前 239 个测试全部通过（2026-11-23，内化 + 控制台）。
 
 ## 日志
 

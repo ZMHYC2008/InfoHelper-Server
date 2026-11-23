@@ -134,6 +134,14 @@ class HduSiteConfig:
     interval_seconds: int
 
 
+@dataclass(frozen=True)
+class AdminConfig:
+    """本机浏览器控制台。只绑回环，绝不经过 natapp。"""
+
+    enabled: bool = True
+    host: str = "127.0.0.1"
+    port: int = 8001
+
 
 @dataclass(frozen=True)
 class PathsConfig:
@@ -154,6 +162,7 @@ class AppConfig:
     security: SecurityConfig
     site: SiteConfig
     paths: PathsConfig
+    admin: AdminConfig = field(default_factory=AdminConfig)
     # 放最后并带默认值：老配置和测试里手写 AppConfig 时不必关心它
     hdusite: HduSiteConfig = field(
         default_factory=lambda: HduSiteConfig(
@@ -372,6 +381,18 @@ def load_config(path: str | Path | None = None) -> AppConfig:
                 f"可用值：{', '.join(COLLEGES)}"
             )
 
+    # [admin] 是可选段：老配置没有它也能启动（默认开启 8001）
+    admin_raw = raw.get("admin", {})
+    if not isinstance(admin_raw, dict):
+        raise ConfigError("[admin] 必须是配置段")
+    admin_enabled = admin_raw.get("enabled", True)
+    if not isinstance(admin_enabled, bool):
+        raise ConfigError("[admin].enabled 必须是布尔值")
+    admin_host = str(admin_raw.get("host", "127.0.0.1"))
+    admin_port = int(admin_raw.get("port", 8001))
+    if not 1 <= admin_port <= 65535:
+        raise ConfigError(f"[admin].port 必须在 1~65535 之间，当前是 {admin_port}")
+
     return AppConfig(
         server=ServerConfig(
             host=_require(server_raw, "server", "host", str),
@@ -439,5 +460,8 @@ def load_config(path: str | Path | None = None) -> AppConfig:
             state_file=_resolve_path(_require(paths_raw, "paths", "state_file", str)),
             db_file=_resolve_path(_require(paths_raw, "paths", "db_file", str)),
             log_dir=_resolve_path(_require(paths_raw, "paths", "log_dir", str)),
+        ),
+        admin=AdminConfig(
+            enabled=admin_enabled, host=admin_host, port=admin_port
         ),
     )

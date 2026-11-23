@@ -110,3 +110,10 @@ enabled = true
 college = ""
 # 抓取间隔（秒）
 interval_seconds = 1800
+
+[admin]
+# 本机浏览器控制台：http://127.0.0.1:8001/
+# 只绑回环，绝不经过 natapp；不要改成 0.0.0.0。
+enabled = true
+host = "127.0.0.1"
+port = 8001

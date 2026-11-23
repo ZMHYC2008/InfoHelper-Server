@@ -99,9 +99,14 @@ InfoHelper/                      ← 项目根（整体可拷贝）
   - 文章只发 `new`；API 统一 `id` + `source`
   - 旧长链批量归一化（169/169）
   - 测试：201 绿（删除了 33 条过时用例；`test_sync`/`test_wechat` 补充中）
-- [ ] 阶段 2：控制台后端
-- [ ] 阶段 3：控制台前端
-- [ ] 阶段 4：集成验收
+- [x] 阶段 2：控制台后端
+  - `app/admin/server.py`（8001，只绑回环），路由：status/accounts/posts/enrich/
+    sync/login/requests/bans/logs/config
+- [x] 阶段 3：控制台前端
+  - `web/` 单页（原生 JS，无构建）：总览 / 文章 / 账号 / 抓取与登录 / 请求 / 日志 / 配置
+- [x] 阶段 4：集成验收
+  - supervisor 自动拉起控制台；`/healthz` + `8001/api/status` 端到端通过
+  - 测试 239 passed
 
 > `external/wechrss/` 暂时保留作对照；验证通过后删除。
 > `website/` 和 `external/` 现在都在 `local-server` 里，git 会覆盖源码
