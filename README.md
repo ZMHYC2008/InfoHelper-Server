@@ -23,10 +23,6 @@
   - `GET /v1/articles/latest`：首次订阅，最新 N 篇 + 游标
   - `X-API-Key` 鉴权、统一错误 JSON
   - 示例终端 `client/terminal.py`：latest → 增量 → upsert
-- 阶段 3.5：已完成并验证
-  - wechrss 账号管理 API：status/detail/sync/update/delete
-  - 本机管理 CLI `tools/wechrss_admin.py`（不走 natapp）
-  - 安卓 KMP 技术/接口/建议文档
 - 阶段 4：已完成并验证
   - 请求日志（`request_log`）
   - 按 IP 限流：普通读 120 次/分钟；加号 10 次/分钟
@@ -88,8 +84,8 @@ curl "http://127.0.0.1/v1/articles?account=MP_WXS_123&cursor=1234&limit=10" `
 ```
 
 返回 `feed.seq > cursor` 的事件，按 `seq` 升序；`next_cursor` 用于下次请求，
-`has_more` 表示还有下一页。同一篇文章可能有 `new` 和 `updated` 多条事件，
-客户端按 `article_id` upsert 即可。
+`has_more` 表示还有下一页。新入库只发 `new`；若遇到旧库保留的历史事件，
+客户端同样按 `article_key` 更新本地记录。
 
 ### 跨来源聚合：`/v1/feed`
 
@@ -100,7 +96,7 @@ curl "http://127.0.0.1/v1/feed?account=jwc,hq&cursor=<next_cursor>" -H "X-API-Ke
 
 微信和官网（`channel=site`）混在同一条流里，按发布时间倒序。
 
-- 游标是 `"<published_at>|<article_id>"`（跨来源无法用单账号的 `feed.seq`）；
+- 游标是 `"<published_at>|<article_key>"`（跨来源无法用单账号的 `feed.seq`）；
 - 非法游标不报错，当从头开始；
 - 按博达文章 id（`a<数字>`）跨栏目/跨来源去重，保留最新的那条。
 
@@ -114,7 +110,7 @@ curl "http://127.0.0.1/v1/posts/wechat:MP_WXS_123:MP_WXS_123_xxx" -H "X-API-Key:
 ```
 
 - 列表带结构化 `sender`（`key/name/channel/kind/avatar_seed`，`kind` = `公众号|部门|AI`）；
-- 列表**不返回正文**，详情才带 `body` 全文；
+- 列表和详情都**不返回正文**，正文由客户端抓取；
 - `stats` 只按渠道计数——分类、概括、记忆都在客户端做。
 
 ### 来源清单：`/v1/sources`
@@ -128,8 +124,7 @@ curl "http://127.0.0.1/v1/sources?channel=site" -H "X-API-Key: <key>"
 
 ## 微信登录与同步（仅本机）
 
-账号删除、触发同步、改配置属于运维操作，**不通过 `/v1` 暴露**，只在本机用 CLI；
-以后收进浏览器控制台。
+扫码登录和手动同步**不通过 `/v1` 暴露**，在本机 CLI 或浏览器控制台执行。
 
 ```powershell
 # 扫码登录（二维码存 data/login-qr.png）
@@ -143,11 +138,11 @@ curl "http://127.0.0.1/v1/sources?channel=site" -H "X-API-Key: <key>"
 .\.venv\Scripts\python -m app.sync --loop
 ```
 
-- 只读 `data/credentials.json`（0600），不碰 wechrss 的库。
+- 只读 由 `[wechrss].credentials` 指定的本地凭证（默认 `data/credentials.json`）；扫码登录与续期可更新它。
 - 文章只发 `new`；重复抓到的直接跳过。
 - 登录失效返回 `auth_expired`，风控返回 `risk_control`，都写 `app_meta.account_issue`；
   风控不会自动重试、不会换号。
-- 摘要/封面缺失不自动补；控制台将提供单条「补全」按钮。
+- 摘要/封面缺失不自动补；控制台提供单条「补全」按钮。
 
 `[wechrss]` 保留原段名，只读取 `credentials`、`ingest_interval_seconds`、
 `request_interval_seconds`、`timeout_seconds`。更新时可直接删除旧的外部进程、
@@ -174,7 +169,7 @@ interval_seconds = 1800
 入库策略：
 
 - 只抓第 1~2 页，连续 5 条已在库 → 认定追平，立即停止（不补历史）；
-- 列表页只有标题和日期 → 入库时抓一次正文，截前 160 字当摘要；
+- 列表页只有标题和日期 → 入库时抓一次正文，截取最多 80 字作为摘要；
 - 纯附件文章用附件名拼摘要；封面只认 `/_upload/article/` 下的正文图，
   并挡掉二维码；
 - 同一篇通知发在部门内多个栏目时，按博达文章 id（`a<数字>`）合并成一行。
@@ -266,7 +261,7 @@ index = "E:\\my_project\\InfoHelper\\website\\index.html"
 - [协作契约](docs/CONTRACT.md) —— 决策档位、工作节奏、技术底线
 - [安卓 KMP 终端指南](docs/android-kmp-terminal-guide.md) —— 技术方案、接口契约、实现建议
 - [安卓 KMP 注意事项](docs/android-kmp-notes.md) —— 零散坑位
-- [本机管理 CLI](docs/admin-cli.md) —— 请求统计、IP 封禁（微信账号管理已内化）
+- [本机管理 CLI](docs/admin-cli.md) —— 请求统计、IP 封禁和浏览器控制台
 
 ## 目录结构
 
