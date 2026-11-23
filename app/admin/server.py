@@ -24,12 +24,13 @@ from typing import Any
 import uvicorn
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse, JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.config import PROJECT_ROOT, AppConfig, load_config
 from app.db import (
     apply_enrichment,
     connect,
+    find_account,
     get_article,
     get_setting,
     init_db,
@@ -38,7 +39,10 @@ from app.db import (
     set_account_meta,
     upsert_account,
 )
-from app.sync import pause_until, resume, run_once, shared_limiter
+from app.sync import (
+    SYNC_INTERVAL_KEY, SYNC_QUIET_KEY, pause_until, read_sync_defaults, resume,
+    shared_limiter,
+)
 from app.wechat.auth import CredentialStore, LoginManager, WeReadAuthClient
 from app.wechat.client import WeReadMobileClient, article_url_from_mpinfo
 from app.wechat.errors import FetcherError
@@ -49,6 +53,35 @@ CHINA_TZ = timezone(timedelta(hours=8))
 # LoginManager 是进程内单例；凭证落 credentials.json，同步 worker 读文件
 _store: CredentialStore | None = None
 _login: LoginManager | None = None
+_login_lock = threading.Lock()
+
+
+class AdminLoginManager(LoginManager):
+    """取消后，无视该次登录尚在返回的网络请求和凭证。"""
+
+    def __init__(self, auth: WeReadAuthClient, store: CredentialStore):
+        super().__init__(auth, self._persist_if_active)
+        self._save_record = store.save_record
+        self._committed = False
+
+    def _persist_if_active(self, record) -> None:
+        with self._lock:
+            if not self._cancel.is_set():
+                self._save_record(record)
+                self._committed = True
+
+    def _update(self, **values: Any) -> None:
+        with self._lock:
+            if not self._cancel.is_set():
+                self._state.update(values)
+
+    def cancel(self) -> None:
+        with self._lock:
+            if not self._committed and self._state["status"] in self.ACTIVE:
+                self._cancel.set()
+                self._state.update(
+                    status="cancelled", message="扫码登录已取消", qr="", confirmUrl=""
+                )
 
 # 同步任务（单任务）：后台线程跑，前端轮询 /api/sync/status
 _task_lock = threading.Lock()
@@ -64,12 +97,13 @@ def _credential_store(config: AppConfig) -> CredentialStore:
     return _store
 
 
-def _login_manager(config: AppConfig) -> LoginManager:
+def _login_manager(config: AppConfig, *, fresh: bool = False) -> LoginManager:
+    # 调用方持有 _login_lock；每次登录使用自己的取消事件和状态。
     global _login
-    if _login is None:
+    if _login is None or (fresh and _login.status()["status"] not in LoginManager.ACTIVE):
         store = _credential_store(config)
         auth = WeReadAuthClient(timeout=config.wechrss.timeout_seconds)
-        _login = LoginManager(auth, store.save_record)
+        _login = AdminLoginManager(auth, store)
     return _login
 
 
@@ -178,8 +212,49 @@ class EnrichBatchIn(BaseModel):
     keys: list[str] = []
 
 
+class SettingsPatch(BaseModel):
+    default_interval_minutes: int | None = Field(default=None, ge=60, le=10080, strict=True)
+    quiet_hours: str | None = None
+    reset: bool = False
+
+
+def _sync_defaults(config: AppConfig) -> dict[str, Any]:
+    interval, quiet = read_sync_defaults(config)
+    return {"default_interval_minutes": interval, "quiet_hours": quiet}
+
+
+def _validate_quiet(value: str | None) -> str | None:
+    if value is None:
+        return None
+    value = value.strip()
+    hhmm = r"(?:[01][0-9]|2[0-3]):[0-5][0-9]"
+    if value and not re.fullmatch(rf"{hhmm}-{hhmm}", value):
+        raise HTTPException(400, "禁止时段应为 HH:MM-HH:MM，例如 23:00-07:00")
+    if value and value[:5] == value[6:]:
+        raise HTTPException(400, "禁止时段的开始和结束不能相同；不限制请清空或勾选「不限制」")
+    return value
+
+
+def _parse_next(value: str | None) -> str | None:
+    if value is None:
+        return None
+    if not re.fullmatch(
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}"
+        r"(?::[0-9]{2}(?:\.[0-9]+)?)?(?:Z|[+-][0-9]{2}:[0-9]{2})?",
+        value.strip(),
+    ):
+        raise HTTPException(400, "下次抓取时间要包含日期和时间，例如 2027-01-01T09:30")
+    try:
+        dt = datetime.fromisoformat(value.strip())
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=CHINA_TZ)
+        return dt.astimezone(CHINA_TZ).isoformat(timespec="seconds")
+    except (ValueError, OverflowError) as exc:
+        raise HTTPException(400, "下次抓取时间无效") from exc
+
+
 class AccountPatch(BaseModel):
-    interval_minutes: int | None = None
+    interval_minutes: int | None = Field(default=None, ge=0, le=10080, strict=True)
     quiet_hours: str | None = None
     next_sync_at: str | None = None
     clear_next: bool = False
@@ -284,6 +359,19 @@ def create_admin_app(config: AppConfig) -> FastAPI:
 
     # ---------------------------------------------------------------- 总览
 
+    @app.get("/docs/{filename}")
+    def docs_file(filename: str) -> FileResponse:
+        """控制台里链接的说明文档（只读 markdown）。"""
+
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+\.md", filename):
+            raise HTTPException(404, "not found")
+        path = PROJECT_ROOT / "docs" / filename
+        if not path.is_file():
+            raise HTTPException(404, "not found")
+        return FileResponse(
+            str(path), media_type="text/plain; charset=utf-8"
+        )
+
     @app.get("/api/status")
     def status() -> dict[str, Any]:
         conn = connect(config.paths.db_file)
@@ -321,16 +409,56 @@ def create_admin_app(config: AppConfig) -> FastAPI:
             "credentials": store.status(),
             "limiter": shared_limiter(config).min_interval,
             "paused_until": pause_until(config),
-            "sync_defaults": {
-                "default_interval_minutes": config.sync.default_interval_minutes,
-                "quiet_hours": config.sync.quiet_hours,
-            },
+            "sync_defaults": _sync_defaults(config),
             "admin": {
                 "host": config.admin.host,
                 "port": config.admin.port,
             },
             "time": _now(),
         }
+
+    # ---------------------------------------------------------------- 设置
+
+    @app.get("/api/settings")
+    def settings() -> dict[str, Any]:
+        return {
+            "ok": True,
+            **_sync_defaults(config),
+            "config_defaults": {
+                "default_interval_minutes": config.sync.default_interval_minutes,
+                "quiet_hours": config.sync.quiet_hours,
+            },
+            "paused_until": pause_until(config),
+        }
+
+    @app.patch("/api/settings")
+    def patch_settings(body: SettingsPatch) -> dict[str, Any]:
+        quiet = _validate_quiet(body.quiet_hours)
+        interval = body.default_interval_minutes
+        if body.reset and (quiet is not None or interval is not None):
+            raise HTTPException(400, "恢复默认不能和保存设置同时提交")
+        conn = connect(config.paths.db_file)
+        try:
+            with conn:
+                if body.reset:
+                    conn.execute(
+                        "DELETE FROM app_meta WHERE key IN (?, ?)",
+                        (SYNC_INTERVAL_KEY, SYNC_QUIET_KEY),
+                    )
+                else:
+                    overrides = []
+                    if interval is not None:
+                        overrides.append((SYNC_INTERVAL_KEY, str(interval)))
+                    if quiet is not None:
+                        overrides.append((SYNC_QUIET_KEY, quiet))
+                    conn.executemany(
+                        "INSERT INTO app_meta (key, value) VALUES (?, ?) "
+                        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        overrides,
+                    )
+        finally:
+            conn.close()
+        return settings()
 
     # ---------------------------------------------------------------- 账号
 
@@ -339,7 +467,10 @@ def create_admin_app(config: AppConfig) -> FastAPI:
         conn = connect(config.paths.db_file)
         try:
             rows = list_accounts_with_counts(conn)
-            return {"ok": True, "items": [dict(r) for r in rows]}
+            return {
+                "ok": True, "items": [dict(r) for r in rows],
+                "sync_defaults": _sync_defaults(config),
+            }
         finally:
             conn.close()
 
@@ -347,15 +478,27 @@ def create_admin_app(config: AppConfig) -> FastAPI:
     def patch_account(
         account_key: str, body: "AccountPatch"
     ) -> dict[str, Any]:
+        quiet = _validate_quiet(body.quiet_hours)
+        next_at = _parse_next(body.next_sync_at)
+        if next_at is not None and body.clear_next:
+            raise HTTPException(400, "不能同时指定下次抓取时间和暂停")
+        clear_next = body.clear_next or (
+            "next_sync_at" in body.model_fields_set and body.next_sync_at is None
+        )
         conn = connect(config.paths.db_file)
         try:
+            row = find_account(conn, account_key)
+            if row is None:
+                raise HTTPException(404, "没有这个账号")
+            if next_at is not None and row["channel"] != "wechat":
+                raise HTTPException(400, "官网由独立 worker 固定周期抓取，不能指定下次抓取时间")
             updated = set_account_meta(
                 conn,
                 account_key,
                 interval_minutes=body.interval_minutes,
-                quiet_hours=body.quiet_hours,
-                next_sync_at=body.next_sync_at,
-                clear_next=body.clear_next,
+                quiet_hours=quiet,
+                next_sync_at=next_at,
+                clear_next=clear_next,
                 kind=body.kind,
             )
             return {"ok": True, "updated": updated}
@@ -435,7 +578,7 @@ def create_admin_app(config: AppConfig) -> FastAPI:
                 f"""
                 SELECT a.article_key, ac.channel AS channel, a.account_key,
                        a.dedupe_key, a.url, a.url_status, a.title, a.summary,
-                       a.summary_status, a.cover_url, a.published_at,
+                       a.summary_status, a.cover_url, a.published_at, a.first_seen_at,
                        ac.display_name AS account_name
                 FROM article a
                 JOIN account ac ON ac.account_key = a.account_key
@@ -462,7 +605,7 @@ def create_admin_app(config: AppConfig) -> FastAPI:
             conn.close()
         if row is None:
             raise HTTPException(404, "没有这篇文章")
-        if pause_until(config) > int(time.time()):
+        if pause_until(config) != 0:
             raise HTTPException(409, "风控暂停中，暂不补全")
 
         try:
@@ -479,7 +622,7 @@ def create_admin_app(config: AppConfig) -> FastAPI:
     @app.post("/api/sync")
     def sync(book: str | None = None) -> dict[str, Any]:
         global _sync_thread
-        if pause_until(config) > int(time.time()):
+        if pause_until(config) != 0:
             raise HTTPException(
                 409, "风控暂停中：等上游恢复后点「解除暂停」再同步"
             )
@@ -507,7 +650,7 @@ def create_admin_app(config: AppConfig) -> FastAPI:
     def enrich_batch(body: EnrichBatchIn) -> dict[str, Any]:
         if not body.keys:
             raise HTTPException(400, "keys 不能为空")
-        if pause_until(config) > int(time.time()):
+        if pause_until(config) != 0:
             raise HTTPException(409, "风控暂停中，暂不补全")
         if len(body.keys) > 20:
             raise HTTPException(400, "一次最多 20 条（微信每条要 2 秒限速）")
@@ -558,17 +701,20 @@ def create_admin_app(config: AppConfig) -> FastAPI:
 
     @app.get("/api/login/status")
     def login_status() -> dict[str, Any]:
-        return {"ok": True, "state": _login_manager(config).status()}
+        with _login_lock:
+            return {"ok": True, "state": _login_manager(config).status()}
 
     @app.post("/api/login/start")
     def login_start() -> dict[str, Any]:
-        return {"ok": True, "state": _login_manager(config).start()}
+        with _login_lock:
+            return {"ok": True, "state": _login_manager(config, fresh=True).start()}
 
     @app.post("/api/login/cancel")
     def login_cancel() -> dict[str, Any]:
-        manager = _login_manager(config)
-        manager.cancel()
-        return {"ok": True, "state": manager.status()}
+        with _login_lock:
+            manager = _login_manager(config)
+            manager.cancel()
+            return {"ok": True, "state": manager.status()}
 
     # ---------------------------------------------------------------- 请求治理
 

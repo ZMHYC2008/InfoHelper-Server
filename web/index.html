@@ -5,155 +5,137 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>InfoHelper 控制台</title>
   <link rel="stylesheet" href="/style.css">
+  <script defer src="/app.js"></script>
 </head>
 <body>
-<header>
-  <h1>InfoHelper 控制台</h1>
-  <div class="small">仅本机 127.0.0.1 · 不经过 natapp</div>
+<header class="masthead">
+  <h1>InfoHelper <span>控制台</span></h1>
+  <span class="local">仅本机 · 127.0.0.1</span>
 </header>
-
-<nav>
-  <button data-view="status" class="active">总览</button>
-  <button data-view="posts">文章</button>
-  <button data-view="accounts">账号</button>
-  <button data-view="sync">抓取 / 登录</button>
-  <button data-view="requests">请求治理</button>
-  <button data-view="logs">日志</button>
-  <button data-view="config">配置</button>
+<nav aria-label="控制台导航">
+  <div class="nav-group">
+    <button data-view="status" class="active" aria-current="page">总览</button>
+    <button data-view="accounts">账号</button>
+    <button data-view="posts">文章</button>
+    <button data-view="sync">抓取与登录</button>
+    <button data-view="settings">设置</button>
+  </div>
+  <div class="nav-group ops">
+    <button data-view="requests">请求治理</button>
+    <button data-view="logs">日志</button>
+    <button data-view="config">配置</button>
+  </div>
 </nav>
-
 <main>
-  <!-- 总览 -->
   <section id="view-status" class="active">
-    <div class="grid" id="status-cards"></div>
-    <div class="card" style="margin-top:12px">
-      <div class="label">微信账号状态</div>
-      <div id="status-issue" class="value" style="font-size:16px"></div>
-      <div id="status-cred" class="small" style="margin-top:6px"></div>
-      <div id="status-paused" class="small" style="margin-top:6px"></div>
-      <button class="ghost" id="resume-btn" style="display:none;margin-top:8px" onclick="resumePaused()">解除暂停（确认已恢复）</button>
-    </div>
-    <div class="card" style="margin-top:12px">
-      <div class="label">隧道 / 公网地址</div>
-      <div id="tunnel-info" class="small"></div>
-    </div>
-    <div class="toolbar">
-      <button class="primary" onclick="refreshStatus()">刷新</button>
+    <div class="page-heading"><div><h2>总览</h2><p>查看系统状态、当前微信抓取策略和公网隧道。</p></div><button id="status-refresh">刷新</button></div>
+    <div id="status-cards" class="grid metrics" aria-live="polite"></div>
+    <div class="grid panels">
+      <article class="card">
+        <h3>微信抓取策略</h3>
+        <dl class="facts"><dt>全局周期</dt><dd id="status-interval">—</dd><dt>全局禁止时段（北京时间）</dt><dd id="status-quiet">—</dd><dt>风控门闩</dt><dd id="status-risk">—</dd></dl>
+        <div class="toolbar"><button data-go="settings">调整策略</button><button class="danger" id="status-resume" data-resume hidden>解除风控暂停</button></div>
+        <p class="message" id="status-message" role="status"></p>
+      </article>
+      <article class="card"><h3>微信登录</h3><dl class="facts"><dt>凭证</dt><dd id="status-cred">—</dd><dt>最近同步问题</dt><dd id="status-issue">—</dd></dl><div class="toolbar"><button data-go="sync">抓取与登录</button></div></article>
+      <article class="card"><h3>公网隧道</h3><p id="tunnel-info" class="multiline">加载中…</p></article>
     </div>
   </section>
-
-  <!-- 文章 -->
-  <section id="view-posts">
-    <div class="toolbar">
-      <select id="post-channel">
-        <option value="">全部渠道</option>
-        <option value="wechat">微信</option>
-        <option value="site">官网</option>
-      </select>
-      <input id="post-account" placeholder="account_key（可选）" size="18">
-      <input id="post-search" placeholder="搜索标题" size="18">
-      <select id="post-summary">
-        <option value="">摘要状态</option>
-        <option value="pending">pending</option>
-        <option value="ready">ready</option>
-        <option value="empty">empty</option>
-        <option value="failed">failed</option>
-      </select>
-      <select id="post-url">
-        <option value="">URL 状态</option>
-        <option value="pending">pending</option>
-        <option value="ready">ready</option>
-      </select>
-      <button class="primary" onclick="loadPosts()">查询</button>
-      <button class="ghost" onclick="batchEnrich()">批量补全（pending）</button>
-      <span class="small" id="post-count"></span>
-    </div>
-    <table>
-      <thead>
-      <tr><th>标题</th><th>来源</th><th>时间</th><th>摘要</th><th>状态</th><th></th></tr>
-      </thead>
-      <tbody id="post-rows"></tbody>
-    </table>
-  </section>
-
-  <!-- 账号 -->
   <section id="view-accounts">
-    <div class="toolbar">
-      <input id="acc-link" placeholder="文章链接（可选）" size="30">
-      <input id="acc-book" placeholder="或 book_id（MP_WXS_...）" size="20">
-      <input id="acc-name" placeholder="名称（可选）" size="14">
-      <button class="primary" onclick="addAccount()">添加</button>
-    </div>
-    <table>
-      <thead><tr><th>头像</th><th>渠道</th><th>账号</th><th>名称</th><th>周期(分)</th><th>禁止时段</th><th>下次抓取</th><th>上次状态</th><th>文章</th><th>操作</th></tr></thead>
-      <tbody id="account-rows"></tbody>
-    </table>
+    <div class="page-heading"><div><h2>账号</h2><p>管理来源，调整微信账号的自动抓取排期。</p></div><button id="account-refresh">刷新</button></div>
+    <article class="card">
+      <h3>添加微信公众号</h3>
+      <form id="account-add" class="toolbar">
+        <label>文章链接<input id="acc-link" placeholder="粘贴微信文章链接" size="26"></label>
+        <span class="form-or">或</span>
+        <label>公众号 ID<input id="acc-book" placeholder="MP_WXS_…" size="16"></label>
+        <label>名称（可选）<input id="acc-name" size="14"></label>
+        <button class="primary">添加</button>
+      </form>
+      <p class="message" id="account-add-message" role="status"></p>
+    </article>
+    <article class="card">
+      <h3>账号列表</h3>
+      <p id="accounts-defaults" class="small">周期／时段留空 = 继承全局。</p>
+      <p class="small">下次抓取采用北京时间（UTC+08:00），留空则暂停该微信号的自动抓取。官网由独立任务按固定周期抓取。<a href="/docs/account-scheduling.md" target="_blank" rel="noopener">账号调度说明 ↗</a></p>
+      <div class="table-wrap"><table>
+        <thead><tr><th>头像</th><th>渠道／类型</th><th>账号</th><th>名称</th><th>周期（分钟）</th><th>禁止时段</th><th>下次抓取</th><th>上次尝试</th><th>文章数</th><th>创建时间／操作</th></tr></thead>
+        <tbody id="account-rows"></tbody>
+      </table></div>
+    </article>
   </section>
-
-  <!-- 抓取 / 登录 -->
+  <section id="view-posts">
+    <div class="page-heading"><div><h2>文章</h2><p>按来源、标题或补全状态筛选；可补全摘要、链接和封面。</p></div></div>
+    <article class="card">
+      <form id="post-query" class="toolbar">
+        <label>渠道<select id="post-channel"><option value="">全部</option><option value="wechat">微信</option><option value="site">官网</option></select></label>
+        <label>账号<input id="post-account" placeholder="account_key" size="16"></label>
+        <label>文章标题<input id="post-search" placeholder="搜索标题" size="16"></label>
+        <label>摘要状态<select id="post-summary"><option value="">全部</option><option>pending</option><option>ready</option><option>empty</option><option>failed</option></select></label>
+        <label>链接状态<select id="post-url"><option value="">全部</option><option>pending</option><option>ready</option></select></label>
+        <button class="primary">查询</button><button type="button" id="post-batch">批量补全待处理项</button>
+      </form>
+      <p id="post-count" class="small"></p><p class="message" id="post-message" role="status"></p>
+      <div class="table-wrap"><table class="posts-table">
+        <thead><tr><th>文章／标识</th><th>来源</th><th>发布时间／入库时间</th><th>摘要</th><th>原文链接／封面</th><th>补全状态</th><th>操作</th></tr></thead>
+        <tbody id="post-rows"></tbody>
+      </table></div>
+    </article>
+  </section>
   <section id="view-sync">
-    <div class="grid">
-      <div class="card">
-        <div class="label">微信登录</div>
-        <div id="login-state" class="small"></div>
-        <img id="login-qr" alt="二维码" style="display:none">
-        <div class="toolbar">
-          <button class="primary" onclick="startLogin()">扫码登录</button>
-          <button class="ghost" onclick="cancelLogin()">取消</button>
-        </div>
-      </div>
-      <div class="card">
-        <div class="label">同步</div>
-        <div class="toolbar">
-          <input id="sync-book" placeholder="book_id（留空=全部）" size="22">
-          <button class="primary" onclick="triggerSync()">立即同步</button>
-        </div>
-        <pre id="sync-result" class="log" style="max-height:240px;display:none"></pre>
-      </div>
+    <div class="page-heading"><div><h2>抓取与登录</h2><p>管理微信凭证，或手动同步文章。定时排期在「账号」页。</p></div></div>
+    <div class="grid panels sync-panels">
+      <article class="card">
+        <h3>微信扫码登录</h3><p class="small">未登录或凭证失效时，请重新扫码。</p>
+        <p id="login-state" role="status">正在读取登录状态…</p>
+        <img id="login-qr" alt="微信扫码登录二维码" hidden>
+        <div class="toolbar"><button class="primary" id="login-start" disabled>开始扫码登录</button><button id="login-cancel" aria-describedby="login-cancel-hint" disabled>取消登录</button></div>
+        <p class="small" id="login-cancel-hint">正在读取登录状态…</p>
+        <p class="message" id="login-message" role="status"></p>
+      </article>
+      <article class="card">
+        <h3>手动同步微信文章</h3><p class="small">不受单号自动排期限制，但仍受全局风控门闩限制。</p>
+        <form id="sync-form" class="toolbar">
+          <label>范围<select id="sync-scope"><option value="all">全部微信账号</option><option value="one">单个微信账号</option></select></label>
+          <label id="sync-account-field" hidden>账号<select id="sync-book"><option value="">请选择</option></select></label>
+          <button class="primary" id="sync-start" disabled>开始同步</button>
+        </form>
+        <div class="sync-progress"><progress id="sync-progress" max="1" value="0" aria-label="同步进度"></progress><span id="sync-state" role="status">正在读取同步状态…</span></div>
+        <p class="message" id="sync-message" role="status"></p>
+        <div class="table-wrap" id="sync-results" hidden><table><thead><tr><th>账号</th><th>结果</th><th>收到</th><th>新增</th><th>说明</th></tr></thead><tbody id="sync-rows"></tbody></table></div>
+      </article>
     </div>
   </section>
-
-  <!-- 请求治理 -->
+  <section id="view-settings">
+    <div class="page-heading"><div><h2>设置</h2><p>修改微信抓取的全局默认策略，不改写配置文件。</p></div></div>
+    <div class="grid panels">
+      <article class="card">
+        <h3>全局抓取策略</h3><p class="small">未自定义的微信账号会继承这些设置。保存后在计算下次排期时生效，不改写已保存的排期。</p>
+        <form id="settings-form" class="fields">
+          <label>抓取周期（分钟）<input type="number" id="settings-interval" min="60" max="10080" step="1" required></label>
+          <label>禁止时段（北京时间）<input id="settings-quiet" placeholder="例如 23:00-07:00" required></label>
+          <label class="checkbox"><input id="settings-unrestricted" type="checkbox">不限制抓取时段</label>
+          <p class="small" id="settings-defaults"></p>
+          <div class="toolbar"><button class="primary" id="settings-save" disabled>保存设置</button><button type="button" id="settings-reset" disabled>恢复默认</button></div>
+        </form>
+        <p class="message" id="settings-message" role="status"></p>
+      </article>
+      <article class="card"><h3>风控门闩</h3><p id="settings-risk">正在读取…</p><p class="small">预计暂停时间到了也不会自动探测。请在确认上游已恢复后解除暂停。</p><button class="danger" id="settings-resume" data-resume hidden>解除风控暂停</button><p class="message" id="settings-risk-message" role="status"></p></article>
+    </div>
+  </section>
   <section id="view-requests">
-    <div class="toolbar">
-      <input id="req-hours" type="number" value="24" min="1" max="720" style="width:80px"> 小时
-      <button class="primary" onclick="loadRequests()">查询</button>
-      <span class="spacer"></span>
-      <input id="ban-ip" placeholder="IP" size="16">
-      <input id="ban-seconds" type="number" value="3600" style="width:90px"> 秒
-      <button class="danger" onclick="addBan()">封禁</button>
-    </div>
-    <div class="grid" id="request-cards"></div>
-    <h3 style="font-size:14px">封禁列表</h3>
-    <table>
-      <thead><tr><th>IP</th><th>原因</th><th>到期</th><th></th></tr></thead>
-      <tbody id="ban-rows"></tbody>
-    </table>
+    <div class="page-heading"><div><h2>请求治理</h2><p>查看近期 API 请求，管理 IP 封禁。</p></div></div>
+    <article class="card"><h3>请求统计</h3><form id="request-query" class="toolbar"><label>统计窗口（小时）<input id="req-hours" type="number" value="24" min="1" max="720" required></label><button class="primary">查询</button></form><div id="request-cards" class="grid metrics"></div></article>
+    <article class="card"><h3>IP 封禁</h3><form id="ban-form" class="toolbar"><label>IP 地址<input id="ban-ip" required></label><label>时长（秒）<input id="ban-seconds" type="number" value="3600" min="1" required></label><button class="danger">封禁</button></form><p class="message" id="request-message" role="status"></p><div class="table-wrap"><table><thead><tr><th>IP</th><th>原因</th><th>到期</th><th>操作</th></tr></thead><tbody id="ban-rows"></tbody></table></div></article>
   </section>
-
-  <!-- 日志 -->
   <section id="view-logs">
-    <div class="toolbar">
-      <select id="log-name">
-        <option value="supervisor">supervisor</option>
-        <option value="sync">sync</option>
-        <option value="hdusite">hdusite</option>
-        <option value="server">server</option>
-        <option value="admin">admin</option>
-      </select>
-      <input id="log-lines" type="number" value="200" style="width:90px"> 行
-      <button class="primary" onclick="loadLogs()">刷新</button>
-    </div>
-    <pre id="log-output" class="log"></pre>
+    <div class="page-heading"><div><h2>日志</h2><p>读取本地服务的最近日志。</p></div></div>
+    <article class="card"><form id="log-query" class="toolbar"><label>进程<select id="log-name"><option>supervisor</option><option>sync</option><option>hdusite</option><option>server</option><option>admin</option></select></label><label>行数<input id="log-lines" type="number" value="200" min="10" max="2000" required></label><button class="primary">刷新</button></form><pre id="log-output" class="log"></pre></article>
   </section>
-
-  <!-- 配置 -->
   <section id="view-config">
-    <div class="toolbar"><button class="primary" onclick="loadConfig()">刷新</button></div>
-    <pre id="config-output" class="log"></pre>
+    <div class="page-heading"><div><h2>配置</h2><p>只读查看启动配置中公开的字段；运行时调度策略请到「设置」。</p></div><button id="config-refresh">刷新</button></div>
+    <article class="card"><pre id="config-output" class="log"></pre></article>
   </section>
 </main>
-
-<script src="/app.js"></script>
 </body>
 </html>

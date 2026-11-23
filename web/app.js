@@ -1,8 +1,11 @@
 /* InfoHelper 控制台前端：原生 JS，无构建。 */
 
-const $ = (sel) => document.querySelector(sel);
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
 
-let syncDefaults = { default_interval_minutes: 360, quiet_hours: "" };
+let loginTimer = null;
+let syncTimer = null;
+let currentAccounts = [];
 
 function esc(value) {
   return String(value ?? "")
@@ -24,34 +27,86 @@ async function api(path, options = {}) {
     data = { ok: false, error: `非 JSON 响应（HTTP ${response.status}）` };
   }
   if (!response.ok || data.ok === false) {
-    const message = data.error || data.detail || `HTTP ${response.status}`;
-    throw new Error(message);
+    throw new Error(data.error || data.detail || `HTTP ${response.status}`);
   }
   return data;
 }
 
-function showError(target, err) {
-  if (target) target.textContent = `错误：${err.message}`;
-  else console.error(err);
+function setMessage(sel, text, isError = false) {
+  const el = $(sel);
+  if (!el) return;
+  el.textContent = text || "";
+  el.classList.toggle("error", isError);
+}
+
+function fmtDate(value) {
+  if (!value) return "—";
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? value : date.toLocaleString();
 }
 
 /* ---------------------------------------------------------------- 导航 */
 
-document.querySelectorAll("nav button").forEach((btn) => {
-  btn.addEventListener("click", () => {
-    document.querySelectorAll("nav button").forEach((b) => b.classList.remove("active"));
-    document.querySelectorAll("section").forEach((s) => s.classList.remove("active"));
-    btn.classList.add("active");
-    const view = btn.dataset.view;
-    $(`#view-${view}`).classList.add("active");
-    if (view === "status") refreshStatus();
-    if (view === "posts") loadPosts();
-    if (view === "accounts") loadAccounts();
-    if (view === "sync") pollLogin();
-    if (view === "requests") loadRequests();
-    if (view === "config") loadConfig();
-  });
+const renderers = {
+  status: refreshStatus,
+  accounts: loadAccounts,
+  posts: loadPosts,
+  sync: () => {
+    refreshLogin();
+    loadSyncState();
+  },
+  settings: loadSettings,
+  requests: loadRequests,
+  logs: loadLogs,
+  config: loadConfig,
+};
+
+function showView(name) {
+  $$("nav button").forEach((b) =>
+    b.classList.toggle("active", b.dataset.view === name)
+  );
+  $$("section").forEach((s) =>
+    s.classList.toggle("active", s.id === `view-${name}`)
+  );
+  const render = renderers[name];
+  if (render) render();
+}
+
+$$("nav button").forEach((btn) => {
+  btn.addEventListener("click", () => showView(btn.dataset.view));
 });
+
+$$("[data-go]").forEach((btn) => {
+  btn.addEventListener("click", () => showView(btn.dataset.go));
+});
+
+/* ---------------------------------------------------------------- 风控暂停 */
+
+async function resumePause(button) {
+  if (!confirm("确认上游已恢复？解除后会立刻允许再次同步。")) return;
+  button.disabled = true;
+  try {
+    await api("/api/resume", { method: "POST" });
+    await refreshStatus();
+    await loadSettings();
+  } catch (err) {
+    alert(err.message);
+  } finally {
+    button.disabled = false;
+  }
+}
+
+function bindResumeButtons() {
+  $$("[data-resume]").forEach((btn) => {
+    if (btn.dataset.bound) return;
+    btn.dataset.bound = "1";
+    btn.addEventListener("click", () => resumePause(btn));
+  });
+}
+
+function setResumeVisible(paused) {
+  $$("[data-resume]").forEach((btn) => (btn.hidden = !paused));
+}
 
 /* ---------------------------------------------------------------- 总览 */
 
@@ -63,7 +118,7 @@ async function refreshStatus() {
       ["文章", data.counts.articles],
       ["来源", data.counts.accounts],
       ["事件", data.counts.feeds],
-      ["限速", `${data.limiter}s`],
+      ["请求限速", `${data.limiter}s`],
     ]
       .map(
         ([label, value]) =>
@@ -71,65 +126,173 @@ async function refreshStatus() {
       )
       .join("");
 
-    const issue = data.account_issue || "正常";
-    const issueEl = $("#status-issue");
-    issueEl.textContent = issue;
-    issueEl.className = "value";
-    issueEl.style.color =
-      issue === "正常" ? "var(--ok)" : issue === "risk_control" ? "var(--warn)" : "var(--danger)";
+    $("#status-interval").textContent = `${data.sync_defaults.default_interval_minutes} 分钟`;
+    $("#status-quiet").textContent =
+      data.sync_defaults.quiet_hours || "不限制";
+    const paused = data.paused_until && data.paused_until !== 0;
+    $("#status-risk").textContent = paused
+      ? `暂停中（预计 ${fmtDate(new Date(data.paused_until * 1000))}）`
+      : "未暂停";
+    setResumeVisible(Boolean(paused));
 
     const cred = data.credentials || {};
     $("#status-cred").textContent = cred.configured
       ? `已登录：${cred.name || cred.vid}（${cred.source}${cred.refreshable ? "，可续期" : ""}）`
-      : "未登录：请到「抓取 / 登录」扫码";
+      : "未登录：去「抓取与登录」扫码";
+    $("#status-issue").textContent = data.account_issue || "正常";
+    $("#status-message").textContent = "";
 
-    syncDefaults = data.sync_defaults || syncDefaults;
-    const paused = data.paused_until && data.paused_until > Math.floor(Date.now() / 1000);
-    const pausedEl = $("#status-paused");
-    const resumeBtn = $("#resume-btn");
-    if (paused) {
-      pausedEl.textContent = `⛔ 风控暂停到 ${new Date(data.paused_until * 1000).toLocaleString()}`;
-      pausedEl.className = "small error";
-      resumeBtn.style.display = "inline-block";
-    } else {
-      pausedEl.textContent = "";
-      pausedEl.className = "small";
-      resumeBtn.style.display = "none";
-    }
     loadTunnel();
   } catch (err) {
-    showError(cards, err);
+    setMessage("#status-message", `错误：${err.message}`, true);
   }
 }
 
 async function loadTunnel() {
   const el = $("#tunnel-info");
-  el.style.whiteSpace = "pre-line";
   try {
     const data = await api("/api/tunnel");
-    el.textContent = `${
-      data.api_base ? `公网地址：${data.api_base}` : "尚无发布地址"
-    }${data.last_status ? `\n最近状态：${data.last_status}` : ""}`;
+    el.textContent = `${data.api_base ? `公网地址：${data.api_base}` : "尚无发布地址"}${
+      data.last_status ? `\n最近状态：${data.last_status}` : ""
+    }`;
   } catch (err) {
     el.textContent = `错误：${err.message}`;
   }
 }
 
-async function resumePaused() {
-  if (!confirm("确认上游已恢复？解除后会立刻允许再次同步。")) return;
+/* ---------------------------------------------------------------- 账号 */
+
+function accountRow(item, defaults) {
+  const isWechat = item.channel === "wechat";
+  const nextValue = item.next_sync_at
+    ? item.next_sync_at.slice(0, 16)
+    : "";
+  return `
+    <tr>
+      <td>${item.avatar_url ? `<img class="avatar" src="${esc(item.avatar_url)}" alt="">` : "—"}</td>
+      <td>${esc(item.channel)}<div class="small">${esc(item.kind || "—")}</div></td>
+      <td class="mono">${esc(item.account_key)}</td>
+      <td>${esc(item.display_name)}</td>
+      <td>
+        <input type="number" min="0" max="10080" value="${esc(item.sync_interval_minutes)}"
+               data-field="interval" style="width:80px" ${isWechat ? "" : "disabled"}>
+        <div class="small">${item.sync_interval_minutes > 0 ? "自定义" : `继承 ${esc(defaults.default_interval_minutes)}`}</div>
+      </td>
+      <td>
+        <input data-field="quiet" value="${esc(item.quiet_hours || "")}"
+               placeholder="继承：${esc(defaults.quiet_hours || "不限制")}" style="width:110px" ${isWechat ? "" : "disabled"}>
+        <div class="small">${item.quiet_hours ? "自定义" : "继承全局"}</div>
+      </td>
+      <td>
+        ${
+          isWechat
+            ? `<input type="datetime-local" data-field="next" value="${esc(nextValue)}" style="width:170px">
+               <div class="small">留空 = 暂停</div>`
+            : `<span class="small">独立任务 · 固定周期</span>`
+        }
+      </td>
+      <td class="small">${esc(item.last_status || "—")}<div class="small">${fmtDate(item.last_synced_at)}</div></td>
+      <td>${esc(item.articles)}</td>
+      <td>
+        <div class="small">${fmtDate(item.created_at)}</div>
+        ${isWechat ? `<button class="ghost" data-save="${esc(item.account_key)}">保存</button>` : ""}
+      </td>
+    </tr>`;
+}
+
+async function loadAccounts() {
+  const rows = $("#account-rows");
   try {
-    await api("/api/resume", { method: "POST" });
-    refreshStatus();
+    const data = await api("/api/accounts");
+    currentAccounts = data.items;
+    const defaults = data.sync_defaults || {
+      default_interval_minutes: 360,
+      quiet_hours: "",
+    };
+    $("#accounts-defaults").textContent = `全局默认：每 ${defaults.default_interval_minutes} 分钟，禁止时段 ${
+      defaults.quiet_hours || "不限制"
+    }（账号留空即继承）。`;
+    rows.innerHTML = currentAccounts
+      .map((item) => accountRow(item, defaults))
+      .join("");
+    $$("[data-save]", rows).forEach((btn) => {
+      btn.addEventListener("click", () => saveAccount(btn));
+    });
   } catch (err) {
-    alert(err.message);
+    setMessage("#account-add-message", `错误：${err.message}`, true);
   }
 }
+
+async function saveAccount(btn) {
+  const tr = btn.closest("tr");
+  const key = btn.dataset.save;
+  const interval = Number($("[data-field=interval]", tr).value) || 0;
+  const quiet = $("[data-field=quiet]", tr).value.trim();
+  const nextInput = $("[data-field=next]", tr);
+  const payload = {
+    interval_minutes: interval,
+    quiet_hours: quiet,
+    next_sync_at: nextInput && nextInput.value ? nextInput.value : null,
+  };
+  btn.disabled = true;
+  btn.textContent = "保存中…";
+  try {
+    await api(`/api/accounts/${encodeURIComponent(key)}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    });
+    btn.textContent = "已保存";
+    await loadAccounts();
+  } catch (err) {
+    alert(`保存失败：${err.message}`);
+    btn.textContent = "保存";
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+$("#account-add")?.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const payload = {
+    link: $("#acc-link").value.trim(),
+    book_id: $("#acc-book").value.trim(),
+    name: $("#acc-name").value.trim(),
+  };
+  if (!payload.link && !payload.book_id) {
+    setMessage("#account-add-message", "需要文章链接或公众号 ID", true);
+    return;
+  }
+  try {
+    const data = await api("/api/accounts", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    setMessage(
+      "#account-add-message",
+      `已添加（${data.status}）：${data.display_name || data.account_key}`
+    );
+    $("#acc-link").value = "";
+    $("#acc-book").value = "";
+    $("#acc-name").value = "";
+    await loadAccounts();
+  } catch (err) {
+    setMessage("#account-add-message", `添加失败：${err.message}`, true);
+  }
+});
+
+$("#account-refresh")?.addEventListener("click", loadAccounts);
 
 /* ---------------------------------------------------------------- 文章 */
 
 function badge(status) {
   const cls =
-    status === "ready" ? "ok" : status === "failed" ? "failed" : status === "empty" ? "empty" : "pending";
+    status === "ready"
+      ? "ok"
+      : status === "failed"
+      ? "failed"
+      : status === "empty"
+      ? "empty"
+      : "pending";
   return `<span class="badge ${cls}">${esc(status || "?")}</span>`;
 }
 
@@ -147,33 +310,35 @@ async function loadPosts() {
   if (summary) params.set("summary_status", summary);
   if (urlStatus) params.set("url_status", urlStatus);
   params.set("limit", "100");
-  rows.innerHTML = `<tr><td colspan="6" class="small">加载中…</td></tr>`;
+
+  rows.innerHTML = `<tr><td colspan="7" class="small">加载中…</td></tr>`;
+  setMessage("#post-message", "");
   try {
     const data = await api(`/api/posts?${params}`);
     $("#post-count").textContent = `共 ${data.count} 条（最多显示 100）`;
     rows.innerHTML = data.items
       .map((item) => {
         const pending =
-          item.summary_status === "pending" || item.url_status === "pending"
-            ? "1"
-            : "0";
+          item.summary_status === "pending" || item.url_status === "pending";
         return `
       <tr>
         <td><a href="${esc(item.url || "#")}" target="_blank" rel="noreferrer">${esc(item.title || "(无标题)")}</a>
-            <div class="small">${esc(item.article_key)}</div></td>
+          <div class="small mono">${esc(item.article_key)}</div></td>
         <td>${esc(item.account_name)}<div class="small">${esc(item.channel)}</div></td>
-        <td class="small">${esc(item.published_at)}</td>
+        <td class="small">发布：${fmtDate(item.published_at)}<div class="small">入库：${fmtDate(item.first_seen_at)}</div></td>
         <td class="small">${esc(item.summary || "")}</td>
+        <td class="small">${item.url ? `<a href="${esc(item.url)}" target="_blank" rel="noreferrer">打开</a>` : "无链接"}
+          ${item.cover_url ? `<div class="small">有封面</div>` : ""}</td>
         <td>${badge(item.summary_status)}<br>${badge(item.url_status)}</td>
-        <td><button class="ghost" data-enrich="${esc(item.article_key)}" data-pending="${pending}">补全</button></td>
+        <td><button class="ghost" data-enrich="${esc(item.article_key)}" data-pending="${pending ? 1 : 0}">补全</button></td>
       </tr>`;
       })
       .join("");
-    rows.querySelectorAll("[data-enrich]").forEach((btn) => {
-      btn.addEventListener("click", () => enrich(btn));
-    });
+    $$("[data-enrich]", rows).forEach((btn) =>
+      btn.addEventListener("click", () => enrich(btn))
+    );
   } catch (err) {
-    showError(rows, err);
+    setMessage("#post-message", `错误：${err.message}`, true);
   }
 }
 
@@ -182,7 +347,10 @@ async function enrich(btn) {
   btn.disabled = true;
   btn.textContent = "补全中…";
   try {
-    const data = await api(`/api/posts/${encodeURIComponent(key)}/enrich`, { method: "POST" });
+    const data = await api(
+      `/api/posts/${encodeURIComponent(key)}/enrich`,
+      { method: "POST" }
+    );
     btn.textContent = data.changed ? "已补全" : "无需补全";
     setTimeout(() => {
       btn.disabled = false;
@@ -199,14 +367,15 @@ async function enrich(btn) {
 }
 
 async function batchEnrich() {
-  const keys = [];
-  document.querySelectorAll('#post-rows [data-pending="1"]').forEach((btn) => {
-    if (keys.length < 20) keys.push(btn.dataset.enrich);
-  });
-  if (!keys.length) return alert("当前列表没有 pending 的文章");
+  const keys = $$('#post-rows [data-pending="1"]')
+    .slice(0, 20)
+    .map((btn) => btn.dataset.enrich);
+  if (!keys.length) {
+    setMessage("#post-message", "当前列表没有待补全的文章");
+    return;
+  }
   if (!confirm(`将补全 ${keys.length} 条（最多 20 条，微信每条约 2 秒）？`)) return;
-  const out = $("#post-count");
-  out.textContent = `补全中… 0/${keys.length}`;
+  setMessage("#post-message", `补全中… 0/${keys.length}`);
   try {
     const data = await api("/api/posts/enrich-batch", {
       method: "POST",
@@ -214,144 +383,33 @@ async function batchEnrich() {
     });
     const changed = data.items.filter((i) => i.changed).length;
     const failed = data.items.filter((i) => i.error).length;
-    out.textContent = `补全完成：${changed} 条有更新，${failed} 条失败`;
+    setMessage(
+      "#post-message",
+      `补全完成：${changed} 条有更新，${failed} 条失败`
+    );
     loadPosts();
   } catch (err) {
-    out.textContent = `批量补全失败：${err.message}`;
+    setMessage("#post-message", `批量补全失败：${err.message}`, true);
   }
 }
 
-/* ---------------------------------------------------------------- 账号 */
+$("#post-query")?.addEventListener("submit", (event) => {
+  event.preventDefault();
+  loadPosts();
+});
+$("#post-batch")?.addEventListener("click", batchEnrich);
 
-async function loadAccounts() {
-  const rows = $("#account-rows");
-  try {
-    const data = await api("/api/accounts");
-    rows.innerHTML = data.items
-      .map((item) => {
-        const custom = item.sync_interval_minutes > 0;
-        return `
-      <tr>
-        <td>${item.avatar_url ? `<img src="${esc(item.avatar_url)}" alt="" style="width:28px;height:28px;border-radius:50%;object-fit:cover">` : "—"}</td>
-        <td>${esc(item.channel)}</td>
-        <td>${esc(item.account_key)}</td>
-        <td>${esc(item.display_name)}</td>
-        <td>
-          <input type="number" min="0" max="10080" value="${esc(item.sync_interval_minutes)}" data-interval style="width:80px" placeholder="0=继承">
-          <div class="small">${custom ? "自定义" : `继承 ${esc(syncDefaults.default_interval_minutes)}`}</div>
-        </td>
-        <td>
-          <input data-quiet value="${esc(item.quiet_hours || "")}" placeholder="继承：${esc(syncDefaults.quiet_hours || "不限制")}" style="width:110px">
-          <div class="small">${item.quiet_hours ? "自定义" : "继承全局"}</div>
-        </td>
-        <td class="small">${esc(item.next_sync_at || "暂停")}</td>
-        <td>${esc(item.last_status || "—")}</td>
-        <td>${esc(item.articles)}</td>
-        <td><button class="ghost" data-save="${esc(item.account_key)}">保存</button></td>
-      </tr>`;
-      })
-      .join("");
-    rows.querySelectorAll("[data-save]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const tr = btn.parentElement.parentElement;
-        const interval = Number(tr.querySelector("[data-interval]").value) || 0;
-        const quiet = tr.querySelector("[data-quiet]").value.trim();
-        saveAccount(btn.dataset.save, interval, quiet);
-      });
-    });
-  } catch (err) {
-    showError(rows, err);
-  }
-}
+/* ---------------------------------------------------------------- 登录 */
 
-async function saveAccount(key, interval, quiet) {
-  try {
-    await api(`/api/accounts/${encodeURIComponent(key)}`, {
-      method: "PATCH",
-      body: JSON.stringify({ interval_minutes: interval, quiet_hours: quiet }),
-    });
-    loadAccounts();
-  } catch (err) {
-    alert(err.message);
-  }
-}
-
-async function addAccount() {
-  const link = $("#acc-link").value.trim();
-  const book_id = $("#acc-book").value.trim();
-  const name = $("#acc-name").value.trim();
-  if (!link && !book_id) return alert("需要链接或 book_id");
-  try {
-    const data = await api("/api/accounts", {
-      method: "POST",
-      body: JSON.stringify({ link, book_id, name }),
-    });
-    alert(`已添加（${data.status}）：${data.display_name}`);
-    $("#acc-link").value = "";
-    $("#acc-book").value = "";
-    $("#acc-name").value = "";
-    loadAccounts();
-  } catch (err) {
-    alert(`添加失败：${err.message}`);
-  }
-}
-
-/* ---------------------------------------------------------------- 同步 / 登录 */
-
-let loginTimer = null;
-
-async function triggerSync() {
-  const book = $("#sync-book").value.trim();
-  const out = $("#sync-result");
-  out.style.display = "block";
-  out.textContent = "已提交，等待后台同步…";
-  try {
-    await api(
-      `/api/sync${book ? `?book=${encodeURIComponent(book)}` : ""}`,
-      { method: "POST" }
-    );
-    pollSyncStatus();
-  } catch (err) {
-    out.textContent = `同步失败：${err.message}`;
-  }
-}
-
-async function pollSyncStatus() {
-  const out = $("#sync-result");
-  try {
-    const data = await api("/api/sync/status");
-    const t = data.task;
-    let text = `[${t.status}] ${t.done}/${t.total || "?"}`;
-    if (t.stopped) text += `\n⚠ 批次提前结束：${t.stopped}`;
-    if (t.error) text += `\n错误：${t.error}`;
-    if (t.results && t.results.length) {
-      text +=
-        "\n\n" +
-        t.results
-          .map(
-            (r) =>
-              `${r.book_id}\n  status=${r.status} received=${r.received} new=${r.new}${
-                r.message ? `\n  ${r.message}` : ""
-              }`
-          )
-          .join("\n\n");
-    }
-    out.textContent = text;
-    if (t.status === "running" || t.status === "starting") {
-      setTimeout(pollSyncStatus, 1500);
-    } else {
-      refreshStatus();
-      loadAccounts();
-    }
-  } catch (err) {
-    out.textContent = `查询进度失败：${err.message}`;
-  }
-}
-
-async function pollLogin() {
-  if (loginTimer) clearInterval(loginTimer);
-  await refreshLogin();
-  loginTimer = setInterval(refreshLogin, 1500);
+function setLoginButtons(state) {
+  const active = ["requesting", "waiting", "scanned", "exchanging", "initializing"].includes(
+    state.status
+  );
+  $("#login-start").disabled = active;
+  $("#login-cancel").disabled = !active;
+  $("#login-cancel-hint").textContent = active
+    ? "登录进行中；点「取消登录」会丢弃这次扫码结果。"
+    : "当前没有进行中的登录。";
 }
 
 async function refreshLogin() {
@@ -362,38 +420,198 @@ async function refreshLogin() {
     const qr = $("#login-qr");
     if (state.qr) {
       qr.src = state.qr;
-      qr.style.display = "block";
+      qr.hidden = false;
     } else {
-      qr.style.display = "none";
+      qr.hidden = true;
     }
-    if (["success", "expired", "declined", "cancelled", "error"].includes(state.status)) {
+    setLoginButtons(state);
+    if (!["requesting", "waiting", "scanned", "exchanging", "initializing"].includes(state.status)) {
       if (loginTimer) clearInterval(loginTimer);
       loginTimer = null;
-      if (state.status === "success") refreshStatus();
+    } else if (!loginTimer) {
+      loginTimer = setInterval(refreshLogin, 2000);
     }
   } catch (err) {
-    $("#login-state").textContent = `错误：${err.message}`;
+    setMessage("#login-message", `错误：${err.message}`, true);
   }
 }
 
-async function startLogin() {
+$("#login-start")?.addEventListener("click", async () => {
   try {
-    const data = await api("/api/login/start", { method: "POST" });
-    $("#login-state").textContent = `[${data.state.status}] ${data.state.message || ""}`;
-    pollLogin();
-  } catch (err) {
-    alert(`登录失败：${err.message}`);
-  }
-}
-
-async function cancelLogin() {
-  try {
-    await api("/api/login/cancel", { method: "POST" });
+    await api("/api/login/start", { method: "POST" });
+    setMessage("#login-message", "已发起扫码登录");
     refreshLogin();
   } catch (err) {
-    alert(err.message);
+    setMessage("#login-message", `登录失败：${err.message}`, true);
+  }
+});
+
+$("#login-cancel")?.addEventListener("click", async () => {
+  try {
+    await api("/api/login/cancel", { method: "POST" });
+    setMessage("#login-message", "已取消本次登录");
+    refreshLogin();
+  } catch (err) {
+    setMessage("#login-message", `取消失败：${err.message}`, true);
+  }
+});
+
+/* ---------------------------------------------------------------- 同步 */
+
+function setSyncScope() {
+  const single = $("#sync-scope").value === "one";
+  $("#sync-account-field").hidden = !single;
+}
+
+async function loadSyncState() {
+  try {
+    const data = await api("/api/sync/status");
+    const task = data.task || { status: "idle" };
+    const total = task.total || 0;
+    const done = task.done || 0;
+    const progress = $("#sync-progress");
+    progress.max = Math.max(total, 1);
+    progress.value = done;
+    $("#sync-state").textContent =
+      task.status === "running" || task.status === "starting"
+        ? `进行中 ${done}/${total || "?"}`
+        : `空闲（上次：${task.status || "idle"}）`;
+    $("#sync-start").disabled = ["running", "starting"].includes(task.status);
+
+    if (task.stopped) {
+      setMessage("#sync-message", `批次提前结束：${task.stopped}`, true);
+    } else if (task.error) {
+      setMessage("#sync-message", `错误：${task.error}`, true);
+    }
+    if (task.results && task.results.length) {
+      $("#sync-results").hidden = false;
+      $("#sync-rows").innerHTML = task.results
+        .map(
+          (r) => `<tr><td class="mono">${esc(r.book_id)}</td><td>${esc(r.status)}</td><td>${esc(r.received)}</td><td>${esc(r.new)}</td><td class="small">${esc(r.message || "")}</td></tr>`
+        )
+        .join("");
+    }
+    if (["running", "starting"].includes(task.status) && !syncTimer) {
+      syncTimer = setInterval(loadSyncState, 2000);
+    }
+    if (!["running", "starting"].includes(task.status) && syncTimer) {
+      clearInterval(syncTimer);
+      syncTimer = null;
+      refreshStatus();
+    }
+  } catch (err) {
+    setMessage("#sync-message", `错误：${err.message}`, true);
   }
 }
+
+async function fillSyncAccounts() {
+  try {
+    const data = await api("/api/accounts?channel=wechat");
+    $("#sync-book").innerHTML =
+      `<option value="">请选择</option>` +
+      data.items
+        .map(
+          (item) =>
+            `<option value="${esc(item.account_key)}">${esc(item.display_name)} (${esc(item.account_key)})</option>`
+        )
+        .join("");
+  } catch (err) {
+    setMessage("#sync-message", `读取账号失败：${err.message}`, true);
+  }
+}
+
+$("#sync-scope")?.addEventListener("change", () => {
+  setSyncScope();
+  fillSyncAccounts();
+});
+
+$("#sync-form")?.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const scope = $("#sync-scope").value;
+  const book = scope === "one" ? $("#sync-book").value : "";
+  if (scope === "one" && !book) {
+    setMessage("#sync-message", "请选择要同步的账号", true);
+    return;
+  }
+  $("#sync-start").disabled = true;
+  $("#sync-results").hidden = true;
+  setMessage("#sync-message", "已提交，等待后台同步…");
+  try {
+    const query = book ? `?book=${encodeURIComponent(book)}` : "";
+    await api(`/api/sync${query}`, { method: "POST" });
+    loadSyncState();
+  } catch (err) {
+    setMessage("#sync-message", `同步失败：${err.message}`, true);
+    $("#sync-start").disabled = false;
+  }
+});
+
+/* ---------------------------------------------------------------- 设置 */
+
+async function loadSettings() {
+  try {
+    const data = await api("/api/settings");
+    $("#settings-interval").value = data.default_interval_minutes;
+    $("#settings-quiet").value = data.quiet_hours || "";
+    $("#settings-unrestricted").checked = !data.quiet_hours;
+    $("#settings-quiet").disabled = !data.quiet_hours;
+    $("#settings-defaults").textContent = `配置文件默认：每 ${data.config_defaults.default_interval_minutes} 分钟，禁止时段 ${
+      data.config_defaults.quiet_hours || "不限制"
+    }`;
+    $("#settings-save").disabled = false;
+    $("#settings-reset").disabled = false;
+    const paused = data.paused_until && data.paused_until !== 0;
+    $("#settings-risk").textContent = paused
+      ? `暂停中（预计 ${fmtDate(new Date(data.paused_until * 1000))}）。到点也不会自动探测。`
+      : "未暂停";
+    setResumeVisible(Boolean(paused));
+    $$("[data-resume]").forEach((btn) => (btn.hidden = !paused));
+  } catch (err) {
+    setMessage("#settings-message", `错误：${err.message}`, true);
+  }
+}
+
+$("#settings-unrestricted")?.addEventListener("change", (event) => {
+  $("#settings-quiet").disabled = event.target.checked;
+  if (event.target.checked) $("#settings-quiet").value = "";
+});
+
+$("#settings-form")?.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const quiet = $("#settings-unrestricted").checked
+    ? ""
+    : $("#settings-quiet").value.trim();
+  const interval = Number($("#settings-interval").value);
+  try {
+    await api("/api/settings", {
+      method: "PATCH",
+      body: JSON.stringify({
+        default_interval_minutes: interval,
+        quiet_hours: quiet,
+      }),
+    });
+    setMessage("#settings-message", "已保存");
+    loadSettings();
+    refreshStatus();
+  } catch (err) {
+    setMessage("#settings-message", `保存失败：${err.message}`, true);
+  }
+});
+
+$("#settings-reset")?.addEventListener("click", async () => {
+  if (!confirm("恢复为配置文件里的默认值？")) return;
+  try {
+    await api("/api/settings", {
+      method: "PATCH",
+      body: JSON.stringify({ reset: true }),
+    });
+    setMessage("#settings-message", "已恢复默认");
+    loadSettings();
+    refreshStatus();
+  } catch (err) {
+    setMessage("#settings-message", `恢复失败：${err.message}`, true);
+  }
+});
 
 /* ---------------------------------------------------------------- 请求治理 */
 
@@ -417,30 +635,35 @@ async function loadRequests() {
       ? bans.items
           .map(
             (b) => `
-        <tr>
-          <td>${esc(b.ip)}</td>
-          <td>${esc(b.reason)}</td>
-          <td class="small">${new Date(b.until_epoch * 1000).toLocaleString()}</td>
-          <td><button class="ghost" data-unban="${esc(b.ip)}">解封</button></td>
-        </tr>`
+        <tr><td class="mono">${esc(b.ip)}</td><td>${esc(b.reason)}</td>
+        <td class="small">${fmtDate(new Date(b.until_epoch * 1000))}</td>
+        <td><button class="ghost" data-unban="${esc(b.ip)}">解封</button></td></tr>`
           )
           .join("")
       : `<tr><td colspan="4" class="small">没有封禁记录</td></tr>`;
-    document.querySelectorAll("[data-unban]").forEach((btn) => {
+    $$("[data-unban]").forEach((btn) =>
       btn.addEventListener("click", async () => {
-        await api(`/api/bans/${encodeURIComponent(btn.dataset.unban)}`, { method: "DELETE" });
+        await api(`/api/bans/${encodeURIComponent(btn.dataset.unban)}`, {
+          method: "DELETE",
+        });
         loadRequests();
-      });
-    });
+      })
+    );
   } catch (err) {
-    showError($("#request-cards"), err);
+    setMessage("#request-message", `错误：${err.message}`, true);
   }
 }
 
-async function addBan() {
+$("#request-query")?.addEventListener("submit", (event) => {
+  event.preventDefault();
+  loadRequests();
+});
+
+$("#ban-form")?.addEventListener("submit", async (event) => {
+  event.preventDefault();
   const ip = $("#ban-ip").value.trim();
   const seconds = Number($("#ban-seconds").value) || 3600;
-  if (!ip) return alert("请输入 IP");
+  if (!ip) return;
   try {
     await api("/api/bans", {
       method: "POST",
@@ -449,9 +672,9 @@ async function addBan() {
     $("#ban-ip").value = "";
     loadRequests();
   } catch (err) {
-    alert(err.message);
+    setMessage("#request-message", `封禁失败：${err.message}`, true);
   }
-}
+});
 
 /* ---------------------------------------------------------------- 日志 / 配置 */
 
@@ -468,6 +691,11 @@ async function loadLogs() {
   }
 }
 
+$("#log-query")?.addEventListener("submit", (event) => {
+  event.preventDefault();
+  loadLogs();
+});
+
 async function loadConfig() {
   const out = $("#config-output");
   try {
@@ -478,6 +706,10 @@ async function loadConfig() {
   }
 }
 
+$("#config-refresh")?.addEventListener("click", loadConfig);
+$("#status-refresh")?.addEventListener("click", refreshStatus);
+
 /* ---------------------------------------------------------------- 初始 */
 
+bindResumeButtons();
 refreshStatus();

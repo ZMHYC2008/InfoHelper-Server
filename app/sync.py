@@ -407,19 +407,46 @@ def _shift_out_of_quiet(dt: datetime, value: str) -> datetime:
     return target
 
 
-def effective_interval(config: AppConfig, row) -> int:
+SYNC_INTERVAL_KEY = "sync_default_interval_minutes"
+SYNC_QUIET_KEY = "sync_quiet_hours"
+
+
+def read_sync_defaults(config: AppConfig) -> tuple[int, str]:
+    """读取同一份运行时快照；空 quiet_hours 是有效的「不限制」覆盖。"""
+    conn = connect(config.paths.db_file)
+    try:
+        overrides = dict(conn.execute(
+            "SELECT key, value FROM app_meta WHERE key IN (?, ?)",
+            (SYNC_INTERVAL_KEY, SYNC_QUIET_KEY),
+        ).fetchall())
+    finally:
+        conn.close()
+
+    interval = config.sync.default_interval_minutes
+    try:
+        override = int(overrides.get(SYNC_INTERVAL_KEY, ""))
+        if 60 <= override <= 10080:
+            interval = override
+    except ValueError:
+        pass
+    quiet = overrides.get(SYNC_QUIET_KEY, config.sync.quiet_hours)
+    return interval, quiet
+
+
+def effective_interval(config: AppConfig, row, *, defaults=None) -> int:
     value = int(row["sync_interval_minutes"] or 0)
-    return value if value > 0 else config.sync.default_interval_minutes
+    return value if value > 0 else (defaults or read_sync_defaults(config))[0]
 
 
-def effective_quiet(config: AppConfig, row) -> str:
-    return (row["quiet_hours"] or "").strip() or config.sync.quiet_hours
+def effective_quiet(config: AppConfig, row, *, defaults=None) -> str:
+    return (row["quiet_hours"] or "").strip() or (defaults or read_sync_defaults(config))[1]
 
 
 def compute_next_at(config: AppConfig, row, *, status: str) -> str:
     """按“抓取更新机制”算出下次时间：状态 + 周期 + 禁止时段。"""
 
     now = datetime.now(CHINA_TZ)
+    defaults = read_sync_defaults(config)
     if status == "risk_control":
         base = now + timedelta(seconds=config.wechrss.risk_pause_seconds)
     elif status == "auth_expired":
@@ -427,10 +454,9 @@ def compute_next_at(config: AppConfig, row, *, status: str) -> str:
     elif status == "error":
         base = now + timedelta(minutes=15)
     else:
-        base = now + timedelta(minutes=effective_interval(config, row))
-    return _shift_out_of_quiet(base, effective_quiet(config, row)).isoformat(
-        timespec="seconds"
-    )
+        base = now + timedelta(minutes=effective_interval(config, row, defaults=defaults))
+    quiet = effective_quiet(config, row, defaults=defaults)
+    return _shift_out_of_quiet(base, quiet).isoformat(timespec="seconds")
 
 
 def _mark_result(config: AppConfig, account_key: str, status: str) -> None:
@@ -489,7 +515,7 @@ def run_forever(config: AppConfig) -> None:
 
             conn = connect(config.paths.db_file)
             try:
-                due = due_accounts(conn)
+                due = due_accounts(conn, channel="wechat")
             finally:
                 conn.close()
 

@@ -544,17 +544,16 @@ def mark_synced(
 
 
 def due_accounts(
-    conn: sqlite3.Connection, now: str | None = None
+    conn: sqlite3.Connection, now: str | None = None, *, channel: str | None = None
 ) -> list[sqlite3.Row]:
-    """到点的账号（本地判断，不发请求）。"""
+    """到点的账号（本地判断，不发请求），可限定渠道。"""
 
-    now = now or now_iso()
-    return conn.execute(
-        "SELECT * FROM account "
-        "WHERE next_sync_at IS NOT NULL AND next_sync_at <= ? "
-        "ORDER BY next_sync_at",
-        (now,),
-    ).fetchall()
+    query = "SELECT * FROM account WHERE next_sync_at IS NOT NULL AND next_sync_at <= ?"
+    params = (now or now_iso(),)
+    if channel is not None:
+        query += " AND channel = ?"
+        params += (channel,)
+    return conn.execute(query + " ORDER BY next_sync_at", params).fetchall()
 
 
 # ---------------------------------------------------------------------------
