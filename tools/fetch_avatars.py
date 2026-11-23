@@ -64,7 +64,7 @@ from bs4 import BeautifulSoup
 
 from app.config import DEFAULT_CONFIG_PATH, load_config
 from app.db import connect, set_account_meta
-from app.hdusite.sources import PUBLIC_SOURCES
+from app.hdusite.sources import ALL_SOURCES
 from app.wechat.models import BROWSER_UA
 
 # favicon 很小；超过这个大小基本是错误页/压缩包，直接放弃
@@ -287,10 +287,10 @@ def _update_avatar(
 
 
 def site_hosts() -> dict[str, str]:
-    """部门 key → 站点 host（来自 PUBLIC_SOURCES，不额外硬编码）。"""
+    """部门/学院 key → 站点 host（来自 ALL_SOURCES）。"""
 
     hosts: dict[str, str] = {}
-    for source in PUBLIC_SOURCES:
+    for source in ALL_SOURCES:
         host = (urlparse(source.list_url).hostname or "").strip()
         if host:
             hosts.setdefault(source.dept, host)
