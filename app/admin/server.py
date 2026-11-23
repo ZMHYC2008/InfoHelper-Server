@@ -1,9 +1,9 @@
-"""本机浏览器控制台（只绑 127.0.0.1，绝不经过 natapp）。
+r"""本机浏览器控制台（只绑 127.0.0.1，绝不经过 natapp）。
 
 启动：
 
 ```powershell
-.\.venv\\Scripts\\python -m app.admin.server
+.\.venv\Scripts\python -m app.admin.server
 ```
 
 默认 <http://127.0.0.1:8001/>。
@@ -483,9 +483,17 @@ def create_admin_app(config: AppConfig) -> FastAPI:
         if name not in allowed:
             raise HTTPException(400, "未知日志")
         path = Path(config.paths.log_dir) / f"{name}.log"
-        if not path.is_file():
+        try:
+            with path.open("rb") as stream:
+                size = stream.seek(0, 2)
+                # 额外保留一个边界字节，区分刚好从行首开始和半行。
+                start = max(0, size - 200_001)
+                stream.seek(start)
+                raw = stream.read(200_001)
+        except FileNotFoundError:
             return {"ok": True, "name": name, "lines": []}
-        raw = path.read_bytes()[-200_000:]
+        if start or len(raw) > 200_000:
+            _, _, raw = raw.partition(b"\n")
         text = None
         for encoding in ("utf-8", "gbk"):
             try:
