@@ -162,17 +162,24 @@ def sources_for_dept(dept_key: str) -> list[SiteSource]:
 
 
 def departments_for_college(college: str | None) -> list[Department]:
+    """用户订阅范围内要抓的部门（单学院，兼容旧接口）。"""
+
+    return departments_for_colleges([college] if college else [])
+
+
+def departments_for_colleges(
+    colleges: list[str] | tuple[str, ...] | None,
+) -> list[Department]:
     """用户订阅范围内要抓的部门。
 
     Args:
-        college: 用户选的学院。None 或空 = 只订阅校级部门。
-
-    Returns:
-        校级部门 + 该学院的部门。
+        colleges: 用户选的学院名列表。空 = 只订阅校级部门。
     """
+
     out = list(DEPARTMENTS)
-    if college:
-        out.extend(d for d in COLLEGE_DEPARTMENTS if d.college == college)
+    wanted = {name for name in (colleges or ()) if name}
+    if wanted:
+        out.extend(d for d in COLLEGE_DEPARTMENTS if d.college in wanted)
     return out
 
 

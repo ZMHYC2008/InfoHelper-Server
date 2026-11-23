@@ -37,7 +37,7 @@
 │         │                                                     │
 │         ▼                                                     │
 │  同步引擎 SyncEngine                                           │
-│    首次 latest → 之后 incremental → 按 review_id/article_id 去重│
+│    首次 latest → 之后 incremental → 按 article_key 去重      │
 │         │                                                     │
 │         ▼                                                     │
 │  本地库 Room：account / article / cursor / sync_log            │
@@ -60,7 +60,8 @@
 - **发现层只在启动/失败时用**，不是每次同步都读 Gitee；
 - **游标是 `feed.seq` 数字**，不是时间；每（渠道，公众号）一个；
 - **`latest` 建游标，`incremental` 走增量**；
-- **本地 upsert 以 `review_id` 为主键**，`article_id` 只做服务端引用；
+- **本地 upsert 用 `article_key`（API 里的 `id`）**，不再有自增 `article_id`；
+  `review_id` 只是兼容字段；
 - **先提交本地事务，再推进游标**，避免崩溃后丢数据。
 
 ## 3. 发现层：Gitee + 解密 + 校验
@@ -182,6 +183,45 @@ GET /healthz
 
 不需要 API key。响应见 3.4。用途：校验地址、判断服务是否在线；不返回数据库或内部路径。
 
+### 4.2.1 账号清单（2026-11-23 新增）
+
+客户端用来渲染“一共有哪些账号、名字、图标、同步周期”。
+
+```http
+GET /v1/accounts?channel=wechat
+X-API-Key: ...
+```
+
+```json
+{
+  "ok": true,
+  "channel": null,
+  "count": 11,
+  "items": [
+    {
+      "key": "MP_WXS_3073501248",
+      "channel": "wechat",
+      "kind": "公众号",
+      "name": "杭电学生",
+      "avatar_url": "/avatars/wechat_MP_WXS_3073501248.png",
+      "active": true,
+      "enabled": true,
+      "articles": 26,
+      "sync_interval_minutes": 360,
+      "last_synced_at": "2026-11-23T19:10:00+08:00",
+      "next_sync_at": "2026-11-24T01:10:00+08:00"
+    }
+  ]
+}
+```
+
+- `avatar_url` 是相对路径，客户端拼 `api_base` 即可；可能为 `null`
+  （客户端用名称首字做占位）。
+- `channel` 可选 `wechat` / `site`，不传返回全部。
+- `kind`：`公众号` / `部门` / `学院`，用于分组展示。
+- `/v1/sources` 仍保留，用于“官网学院选择”（含 19 个学院和默认部门）；
+  普通“我有哪些来源”列表用 `/v1/accounts`。
+
 ### 4.3 注册公众号（可选）
 
 ```http
@@ -206,18 +246,12 @@ Content-Type: application/json
   "ok": true,
   "status": "added",
   "account": { "channel": "wechat", "key": "MP_WXS_123", "name": "公众号名" },
-  "created_locally": true,
-  "account_issue": "",
-  "sync": "scheduled",
-  "wechrss_version": "4.2.0"
+  "created_locally": true
 }
 ```
 
-`status` 为 `added` 或 `exists`；`account_issue` 非空表示服务端账号需要处理
-（`auth_expired` / `risk_control`）；`sync` 为 `scheduled` 或 `paused`。
-
-注册是服务端向 wechrss 添加公众号，可能触发链接解析，**不是**每次启动都要调用。
-建议终端只在“添加公众号”页面调用；普通用户使用预先注册好的账号即可。
+`status` 为 `added` 或 `exists`。注册在服务端本地完成（链接解析 / book_id 规范化），
+不再转发给外部进程；链接解析可能抓一次微信页面，遇到风控会返回 400/502 提示稍后再试。
 
 主要错误：
 
@@ -248,8 +282,8 @@ X-API-Key: ...
   "items": [
     {
       "seq": 1231,
-      "kind": "updated",
-      "article_id": 45,
+      "kind": "new",
+      "article_key": "wechat:MP_WXS_123:MP_WXS_123_xxx",
       "review_id": "MP_WXS_123_xxx",
       "url": "https://mp.weixin.qq.com/s/...",
       "url_status": "ready",
@@ -259,7 +293,6 @@ X-API-Key: ...
       "cover_url": "https://...",
       "published_at": "2026-11-06T08:00:00+08:00",
       "first_seen_at": "2026-11-06T11:00:00+08:00",
-      "updated_at": "2026-11-06T11:00:00+08:00",
       "ingested_at": "2026-11-06T11:00:00+08:00"
     }
   ],
@@ -316,7 +349,7 @@ X-API-Key: ...
 补拉游标：从 0 开始，调用 /v1/articles，直到追上主游标
 ```
 
-两条流可能返回同一篇文章，终端按 `review_id`（或 `article_id`）去重。
+两条流可能返回同一篇文章，终端按 `article_key`（API 的 `id`）去重。
 补拉不要覆盖主游标；建议本地单独存 `backfill_cursor`。
 
 ### 4.7 错误约定
@@ -343,8 +376,8 @@ X-API-Key: ...
 |---|---|---|
 | `seq` | int | 事件游标，全局自增；同一账号内单调 |
 | `kind` | string | `new` / `updated`；`removed` 预留但当前不会出现 |
-| `article_id` | int | 服务端文章行 id；数据库重建后可能变化 |
-| `review_id` | string | 稳定业务键（wechrss review_id）；建议本地主键 |
+| `article_key` | string | **稳定主键**（`channel:account_key:dedupe_key`），建议本地主键 |
+| `review_id` | string | 兼容字段，值等于 `dedupe_key`；官网是 `a<id>` |
 | `url` | string? | 原文链接；可能为 null，见 `url_status` |
 | `url_status` | string | `ready` / `pending`；pending 时不要打开 |
 | `title` | string? | 标题 |
@@ -353,7 +386,6 @@ X-API-Key: ...
 | `cover_url` | string? | 封面图 |
 | `published_at` | string? | 文章发布时间，可能为空 |
 | `first_seen_at` | string | 服务端首次入库时间 |
-| `updated_at` | string | 服务端最近一次元数据变化时间 |
 | `ingested_at` | string | 本条事件的入库时间 |
 | `latest_ingested_at` | string? | 本次返回中最新的入库时间，仅展示用 |
 
@@ -422,8 +454,8 @@ suspend fun syncAccount(account: AccountRef) {
 
 ### 5.3 本地 upsert
 
-- 推荐主键：`(account_key, review_id)`；
-- `article_id` 只保存为服务端引用，不单独作为跨重建的主键；
+- 推荐主键：`article_key`（API 的 `id`），单键即可；
+- `review_id` 只作兼容字段，不单独作为跨重建的主键；
 - 同一篇文章收到 `updated` 时覆盖标题、摘要、URL、封面、发布时间；
 - 如果本地已有 `last_seq`，只接受 `seq >= last_seq` 的事件，避免并发/补拉把旧数据写回去；
 - `url_status=pending` 时保留旧 URL（如果有），不要用空值覆盖。
@@ -432,7 +464,7 @@ suspend fun syncAccount(account: AccountRef) {
 
 - 同一账号同时只跑一个同步任务（WorkManager `uniqueWork` 或 Mutex）；
 - 多个账号可以并行，但共用 API key，注意总请求量；
-- `latest` 与补拉会重叠，按 `review_id` 幂等；
+- `latest` 与补拉会重叠，按 `article_key` 幂等；
 - 收到重复事件不报错，直接 upsert。
 
 ## 6. 本地数据模型（Room 建议）
@@ -657,7 +689,7 @@ WorkManager PeriodicWorkRequest(15 分钟)
 - 摘要可能永远为空（`summary_status=empty`），这是正常情况。
 - natapp 免费地址会变；发现层必须工作，不能把地址写死在代码里。
 - `POST /v1/accounts` 的链接解析可能触发微信侧风控；添加失败要让用户稍后再试。
-- 服务端数据库重建后 `article_id` 可能变化，因此本地主键建议用 `review_id`。
+- 服务端数据库重建后 `article_key` 不变（业务键），本地主键直接用它。
 - 如果以后服务端加 `/v2`，终端按 `healthz.version` / 响应字段做兼容判断，
   不要静默猜测语义。
 

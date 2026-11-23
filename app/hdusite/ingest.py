@@ -41,7 +41,7 @@ from app.hdusite import boda
 from app.hdusite.sources import (
     ALL_DEPARTMENTS,
     ALL_SOURCES,
-    departments_for_college,
+    departments_for_colleges,
 )
 
 logger = logging.getLogger("infohelper.site")
@@ -310,6 +310,7 @@ def run_once(
     db_file,
     *,
     college: str | None = None,
+    colleges: list[str] | None = None,
     with_body: bool = True,
     limit_sources: int | None = None,
 ) -> SiteIngestStats:
@@ -336,7 +337,8 @@ def run_once(
     stats = SiteIngestStats()
 
     # 要抓的部门
-    departments = departments_for_college(college)
+    wanted = colleges if colleges is not None else ([college] if college else [])
+    departments = departments_for_colleges(wanted)
     dept_keys = {d.key for d in departments}
 
     sources = [s for s in ALL_SOURCES if s.dept in dept_keys]
@@ -398,11 +400,16 @@ def ensure_accounts(db_file) -> int:
     return created
 
 
-def run_forever(db_file, interval_seconds: int, college: str | None = None) -> None:
+def run_forever(
+    db_file,
+    interval_seconds: int,
+    college: str | None = None,
+    colleges: list[str] | None = None,
+) -> None:
     backoff = 5
     while True:
         try:
-            stats = run_once(db_file, college=college)
+            stats = run_once(db_file, college=college, colleges=colleges)
             logger.info("官网入库完成：%s", stats.summary())
             backoff = 5
             time.sleep(interval_seconds)

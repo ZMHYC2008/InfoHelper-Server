@@ -119,10 +119,12 @@ class HduSiteConfig:
     """
 
     enabled: bool
-    # 用户选的学院。空 = 只抓校级公共栏目。
+    # 用户选的学院（单选，兼容旧配置）。
     college: str
+    # 多选学院；非空时优先于 college。空 = 只抓校级公共栏目。
+    colleges: tuple[str, ...] = ()
     # 抓取间隔（秒）。官网更新以"天"为单位，30 分钟足够。
-    interval_seconds: int
+    interval_seconds: int = 1800
 
 
 @dataclass(frozen=True)
@@ -340,14 +342,28 @@ def load_config(path: str | Path | None = None) -> AppConfig:
 
     # 校验学院名：拼错了直接报错，别等跑起来才发现一个都没抓
     hdusite_college = hdusite_college.strip()
-    if hdusite_college:
+    hdusite_colleges_raw = hdusite_raw.get("colleges", [])
+    if not isinstance(hdusite_colleges_raw, list) or not all(
+        isinstance(item, str) for item in hdusite_colleges_raw
+    ):
+        raise ConfigError("[hdusite].colleges 必须是字符串数组")
+    hdusite_colleges = tuple(
+        item.strip() for item in hdusite_colleges_raw if item.strip()
+    )
+    if hdusite_college or hdusite_colleges:
         from app.hdusite.sources import COLLEGES
 
-        if hdusite_college not in COLLEGES:
+        if hdusite_college and hdusite_college not in COLLEGES:
             raise ConfigError(
                 f"[hdusite].college = {hdusite_college!r} 不是已知学院；"
                 f"可用值：{', '.join(COLLEGES)}"
             )
+        for name in hdusite_colleges:
+            if name not in COLLEGES:
+                raise ConfigError(
+                    f"[hdusite].colleges 里的 {name!r} 不是已知学院；"
+                    f"可用值：{', '.join(COLLEGES)}"
+                )
 
     # [admin] 是可选段：老配置没有它也能启动（默认开启 8001）
     admin_raw = raw.get("admin", {})
@@ -409,6 +425,7 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         hdusite=HduSiteConfig(
             enabled=hdusite_enabled,
             college=hdusite_college,
+            colleges=hdusite_colleges,
             interval_seconds=hdusite_interval,
         ),
         paths=PathsConfig(
