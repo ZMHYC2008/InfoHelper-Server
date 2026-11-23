@@ -64,12 +64,23 @@ def select_feed(
     cursor: tuple[str, str] | None,
     limit: int,
 ) -> list[sqlite3.Row]:
-    """跨来源取一页文章，按 (published_at DESC, article_key DESC)。
+    """跨来源取一页文章；单来源查询保留全部记录。"""
 
-    跨渠道仍按博达文章 id（URL 里的 `a<数字>`）去重；
-    单来源查询没必要去重。
-    """
+    return select_page(
+        conn, channel=channel, account_keys=account_keys, cursor=cursor,
+        limit=limit, dedupe=not account_keys or len(account_keys) > 1,
+    )
 
+
+def select_page(
+    conn: sqlite3.Connection,
+    *,
+    channel: str | None,
+    account_keys: list[str] | None,
+    cursor: tuple[str, str] | None,
+    limit: int,
+    dedupe: bool,
+) -> list[sqlite3.Row]:
     where = ["1 = 1"]
     params: list[Any] = []
 
@@ -82,33 +93,39 @@ def select_feed(
         where.append(f"a.account_key IN ({placeholders})")
         params.extend(account_keys)
 
-    if cursor is not None:
-        ts, key = cursor
-        where.append(
-            "(COALESCE(a.published_at, a.first_seen_at) < ? OR "
-            "(COALESCE(a.published_at, a.first_seen_at) = ? AND a.article_key < ?))"
-        )
-        params.extend([ts, ts, key])
-
-    dedupe = account_keys is None or len(account_keys) > 1
-    params.append(limit * 3 if dedupe else limit)
-
-    sql = f"""
+    # 先在当前来源范围内选定每篇文章的代表，再套用游标。否则代表
+    # 被上一页过滤掉时，其较旧的转载会冒出来，固定倍数超取也无法兜底。
+    ordering = "sort_key DESC, article_key DESC"
+    candidates = f"""
         SELECT {ARTICLE_COLUMNS},
                COALESCE(a.published_at, a.first_seen_at) AS sort_key
         FROM article a
         JOIN account ac ON ac.channel = a.channel AND ac.account_key = a.account_key
         WHERE {' AND '.join(where)}
-        ORDER BY sort_key DESC, a.article_key DESC
-        LIMIT ?
     """
-    rows = conn.execute(sql, params).fetchall()
-    if not dedupe:
-        return rows[:limit]
-    return dedupe_by_article(rows)[:limit]
+    page_filters = []
+    if dedupe:
+        conn.create_function("article_body_key", 2, article_body_key, deterministic=True)
+        candidates = f"""
+            SELECT *, ROW_NUMBER() OVER (
+                PARTITION BY article_body_key(url, article_key)
+                ORDER BY {ordering}
+            ) AS body_rank
+            FROM ({candidates})
+        """
+        page_filters.append("body_rank = 1")
+    if cursor is not None:
+        page_filters.append("(sort_key, article_key) < (?, ?)")
+        params.extend(cursor)
+    page_where = "WHERE " + " AND ".join(page_filters) if page_filters else ""
+    params.append(limit)
+    return conn.execute(
+        f"SELECT * FROM ({candidates}) {page_where} ORDER BY {ordering} LIMIT ?",
+        params,
+    ).fetchall()
 
 
-def article_body_key(url: str, article_key: str) -> str:
+def article_body_key(url: str | None, article_key: str) -> str:
     """跨来源去重键：优先 URL 里的 `a<数字>`（博达跨栏目稳定），否则用 article_key。
 
     **不用标题**：不同文章可能同标题（后勤发过两次「关于处理废旧物资的通知」）。
@@ -118,20 +135,6 @@ def article_body_key(url: str, article_key: str) -> str:
     if m:
         return m.group(1)
     return f"#{article_key}"
-
-
-def dedupe_by_article(rows: list[sqlite3.Row]) -> list[sqlite3.Row]:
-    """按文章 id 去重，保留已排序结果里的第一条（即最新）。"""
-
-    seen: set[str] = set()
-    out: list[sqlite3.Row] = []
-    for row in rows:
-        key = article_body_key(row["url"], row["article_key"])
-        if key in seen:
-            continue
-        seen.add(key)
-        out.append(row)
-    return out
 
 
 def count_feed(

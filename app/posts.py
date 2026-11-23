@@ -34,22 +34,7 @@ from __future__ import annotations
 import sqlite3
 from typing import Any
 
-from app.feed import dedupe_by_article, make_cursor, parse_cursor
-
-POST_COLUMNS = """
-    a.article_key   AS article_key,
-    a.dedupe_key    AS dedupe_key,
-    a.url           AS url,
-    a.url_status    AS url_status,
-    a.title         AS title,
-    a.summary       AS summary,
-    a.cover_url     AS cover_url,
-    a.published_at  AS published_at,
-    a.first_seen_at AS first_seen_at,
-    a.channel       AS channel,
-    a.account_key   AS account_key,
-    ac.display_name AS account_name
-"""
+from app.feed import make_cursor, parse_cursor, select_page
 
 
 def _sender(channel: str, account_key: str, account_name: str) -> dict[str, Any]:
@@ -83,39 +68,10 @@ def select_posts(
 ) -> list[sqlite3.Row]:
     """取一页动态，按发布时间倒序。"""
 
-    where = ["1 = 1"]
-    params: list[Any] = []
-
-    if channel:
-        where.append("a.channel = ?")
-        params.append(channel)
-
-    if account_keys:
-        placeholders = ",".join("?" * len(account_keys))
-        where.append(f"a.account_key IN ({placeholders})")
-        params.extend(account_keys)
-
-    if cursor is not None:
-        ts, key = cursor
-        where.append(
-            "(COALESCE(a.published_at, a.first_seen_at) < ? OR "
-            "(COALESCE(a.published_at, a.first_seen_at) = ? AND a.article_key < ?))"
-        )
-        params.extend([ts, ts, key])
-
-    params.append(limit * 3)
-
-    sql = f"""
-        SELECT {POST_COLUMNS},
-               COALESCE(a.published_at, a.first_seen_at) AS sort_key
-        FROM article a
-        JOIN account ac ON ac.channel = a.channel AND ac.account_key = a.account_key
-        WHERE {' AND '.join(where)}
-        ORDER BY sort_key DESC, a.article_key DESC
-        LIMIT ?
-    """
-    rows = conn.execute(sql, params).fetchall()
-    return dedupe_by_article(rows)[:limit]
+    return select_page(
+        conn, channel=channel, account_keys=account_keys, cursor=cursor,
+        limit=limit, dedupe=True,
+    )
 
 
 def post_payload(row: sqlite3.Row) -> dict[str, Any]:

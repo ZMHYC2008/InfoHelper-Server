@@ -456,20 +456,10 @@ def build_router(config: AppConfig) -> APIRouter:
                 channel=channel,
                 account_keys=account_keys,
                 cursor=parse_cursor(cursor),
-                limit=limit,
+                limit=limit + 1,
             )
-            items = [post_payload(row) for row in rows]
-
-            has_more = False
-            if items:
-                more = select_posts(
-                    conn,
-                    channel=channel,
-                    account_keys=account_keys,
-                    cursor=parse_cursor(items[-1]["cursor"]),
-                    limit=1,
-                )
-                has_more = bool(more)
+            has_more = len(rows) > limit
+            items = [post_payload(row) for row in rows[:limit]]
 
             return {
                 "ok": True,

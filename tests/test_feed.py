@@ -439,6 +439,48 @@ def test_feed_keeps_same_title_different_article(dup_db):
     assert "a302314" in keys
 
 
+@pytest.mark.parametrize("route", ["feed", "posts"])
+def test_deduplication_precedes_pagination(client, seeded, route):
+    now = dbmod.now_iso()
+    conn = dbmod.connect(seeded)
+    try:
+        # 重复项多于旧方案的固定超取量；同秒按 article_key 决定代表。
+        for n in range(8):
+            key = f"dept-{n}"
+            dbmod.upsert_account(conn, "site", key, key, now)
+            dbmod.upsert_article(
+                conn, "site", key, "a1234",
+                {
+                    "url": f"https://{key}.hdu.edu.cn/c{n}a1234/page.htm",
+                    "published_at": "2026-11-20T00:00:00+08:00",
+                },
+                now,
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+    headers = {"X-API-Key": "test-key"}
+    params = {"limit": 1, "channel": "site"}
+    for key, has_more in [
+        ("site:dept-7:a1234", True),
+        ("site:jwc:a303037", True),
+        ("site:computer:a302544", False),
+    ]:
+        response = client.get(f"/v1/{route}", headers=headers, params=params)
+        assert response.status_code == 200
+        page = response.json()
+        id_field = "article_key" if route == "feed" else "id"
+        assert [item[id_field] for item in page["items"]] == [key]
+        assert page["has_more"] is has_more
+        params["cursor"] = page["next_cursor"]
+
+    empty = client.get(f"/v1/{route}", headers=headers, params=params).json()
+    assert empty["items"] == []
+    assert empty["next_cursor"] is None
+    assert empty["has_more"] is False
+
+
 # ---------------------------------------------------------------- 学院校验
 
 def test_check_college_accepts_known():
