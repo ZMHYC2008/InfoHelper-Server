@@ -134,25 +134,27 @@ def test_extract_identity_html_without_biz_returns_none():
 # ------------------------------------------------------------ URL 归一化
 
 
-def test_normalize_wechat_url_drops_tracking_params():
-    """chksm/scene/subscene/from 都是跟踪参数，必须去掉。"""
+def test_normalize_wechat_url_only_drops_fragment():
+    """只去掉 fragment；chksm/scene 等参数必须保留（删了会参数错误）。"""
 
     noisy = (
         f"{LONG_URL}&chksm=deadbeef&scene=21&subscene=10000"
         "&from=timeline&isappinstalled=0#wechat_redirect"
     )
+    expected = (
+        f"{LONG_URL}&chksm=deadbeef&scene=21&subscene=10000"
+        "&from=timeline&isappinstalled=0"
+    )
 
-    assert normalize_wechat_url(noisy) == LONG_URL
+    assert normalize_wechat_url(noisy) == expected
 
 
-def test_normalize_wechat_url_keeps_identity_params_only():
-    """只保留 __biz/mid/idx/sn，且顺序固定。"""
+def test_normalize_wechat_url_keeps_query_order():
+    """参数顺序原样保留，不重排。"""
 
     shuffled = f"https://mp.weixin.qq.com/s?sn=abc&idx=1&mid=2&__biz={BIZ}"
 
-    assert normalize_wechat_url(shuffled) == (
-        f"https://mp.weixin.qq.com/s?__biz={BIZ}&mid=2&idx=1&sn=abc"
-    )
+    assert normalize_wechat_url(shuffled) == shuffled
 
 
 def test_normalize_wechat_url_leaves_other_hosts_alone():
@@ -197,8 +199,8 @@ def test_parse_articles_payload_current_data_shape():
     assert first.title == "标题1"
     assert first.summary == "摘要1"
     assert first.cover_url == "https://img/1.jpg"
-    # 长链归一化后入库，去掉 chksm
-    assert first.url == LONG_URL
+    # URL 原样保留（只去 fragment），chksm 必须留着
+    assert first.url == f"{LONG_URL}&chksm=deadbeef"
     assert first.publish_at == 1700000000
 
 
@@ -379,19 +381,21 @@ def test_decode_biz_rejects_non_numeric(value):
 # ------------------------------------------------------------ mpInfo → URL
 
 
-def test_article_url_from_mpinfo_prefers_long_link_and_normalizes():
+def test_article_url_from_mpinfo_prefers_long_link():
     mp_info = {
         "doc_url": f"{LONG_URL}&chksm=deadbeef&scene=21",
         "url": "https://mp.weixin.qq.com/s?__biz=OTHER",
     }
 
-    assert article_url_from_mpinfo(mp_info, {}) == LONG_URL
+    assert article_url_from_mpinfo(mp_info, {}) == (
+        f"{LONG_URL}&chksm=deadbeef&scene=21"
+    )
 
 
 def test_article_url_from_mpinfo_falls_back_to_review_url():
     review = {"url": f"{LONG_URL}&from=timeline"}
 
-    assert article_url_from_mpinfo({}, review) == LONG_URL
+    assert article_url_from_mpinfo({}, review) == f"{LONG_URL}&from=timeline"
 
 
 def test_article_url_from_mpinfo_synthesizes_short_link_from_original_id():
@@ -400,10 +404,10 @@ def test_article_url_from_mpinfo_synthesizes_short_link_from_original_id():
     assert url == "https://mp.weixin.qq.com/s/AbCdEf"
 
 
-def test_article_url_from_mpinfo_normalizes_original_id_long_link():
+def test_article_url_from_mpinfo_keeps_original_id_long_link_params():
     mp_info = {"originalId": f"{LONG_URL}&scene=21"}
 
-    assert article_url_from_mpinfo(mp_info, {}) == LONG_URL
+    assert article_url_from_mpinfo(mp_info, {}) == f"{LONG_URL}&scene=21"
 
 
 def test_article_url_from_mpinfo_returns_empty_without_any_hint():

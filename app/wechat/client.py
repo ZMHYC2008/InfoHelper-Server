@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import re
 from typing import Any
-from urllib.parse import parse_qs, quote, urlencode, urlparse, urlunparse
+from urllib.parse import quote, urlparse, urlunparse
 
 import requests
 
@@ -29,9 +29,6 @@ from app.wechat.errors import (
 )
 from app.wechat.limiter import PolicyLimiter
 from app.wechat.models import MOBILE_BASE, MOBILE_UA, MP_BASE, Article
-
-# 长链里决定文章身份的参数；其余（chksm/scene/from/...）都是跟踪参数
-_KEEP_QUERY = ("__biz", "mid", "idx", "sn")
 
 
 def normalize_book_id(value: str) -> str:
@@ -47,23 +44,24 @@ def normalize_book_id(value: str) -> str:
 
 
 def normalize_wechat_url(url: str) -> str:
-    """只保留文章身份参数，去掉分享/跟踪参数和 fragment。"""
+    """只去掉 fragment（`#rd` 之类）。
+
+    ## 为什么不能删 query 参数
+
+    微信文章链接的 `chksm` 是必需的；删掉后服务端返回“参数错误”/JS 挑战页。
+    实测同一篇：原始长链 4 MB 且 `js_content` 命中；
+    只留 `__biz/mid/idx/sn` 的归一化链接只有 18 KB 且无正文。
+
+    去重靠 `review_id`（`article_key`），不依赖 URL。
+    """
 
     if not url:
         return url
     parsed = urlparse(url)
     if (parsed.hostname or "").lower() != "mp.weixin.qq.com":
         return url
-    query = parse_qs(parsed.query)
-    parts = []
-    for key in _KEEP_QUERY:
-        values = query.get(key)
-        if values:
-            parts.append(f"{key}={values[0]}")
-    if not parts:
-        return url
     return urlunparse(
-        (parsed.scheme, parsed.netloc, parsed.path, "", "&".join(parts), "")
+        (parsed.scheme, parsed.netloc, parsed.path, parsed.params, parsed.query, "")
     )
 
 
