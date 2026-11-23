@@ -32,6 +32,7 @@ from app.wechat.errors import (
     FetcherError,
     QRDeclinedError,
     QRExpiredError,
+    RiskControlError,
     WeReadAuthError,
 )
 from app.wechat.models import (
@@ -292,16 +293,23 @@ class WeReadAuthClient:
         }
         headers = dict(VERSION_HEADERS)
         headers["Content-Type"] = "application/json; charset=UTF-8"
-        response = self.session.post(
-            f"{WEREAD_BASE}/login",
-            headers=headers,
-            data=json.dumps(
-                body, separators=(",", ":"), ensure_ascii=False
-            ).encode("utf-8"),
-            timeout=self.timeout,
-        )
+        try:
+            response = self.session.post(
+                f"{WEREAD_BASE}/login",
+                headers=headers,
+                data=json.dumps(
+                    body, separators=(",", ":"), ensure_ascii=False
+                ).encode("utf-8"),
+                timeout=self.timeout,
+            )
+        except requests.RequestException as exc:
+            raise FetcherError(f"微信读书续期请求失败：{type(exc).__name__}") from exc
+        if response.status_code == 429:
+            raise RiskControlError("微信读书续期 HTTP 429：请求过于频繁")
         payload = self._json_response(response, "微信读书凭证续期")
         code, msg = self._payload_error(payload)
+        if code in {-2041, -2010}:
+            raise RiskControlError(f"微信读书续期风控/限频错误 {code}：{msg}")
         access_token = str(payload.get("accessToken") or "")
         if not response.ok or not access_token:
             raise WeReadAuthError(

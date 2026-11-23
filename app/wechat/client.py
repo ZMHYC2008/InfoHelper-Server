@@ -234,9 +234,12 @@ class WeReadMobileClient:
 
     def _get_json(self, path: str, params: dict[str, Any]) -> dict[str, Any]:
         self.limiter.wait()
-        response = self.session.get(
-            MOBILE_BASE + path, params=params, timeout=self.timeout
-        )
+        try:
+            response = self.session.get(
+                MOBILE_BASE + path, params=params, timeout=self.timeout
+            )
+        except requests.RequestException as exc:
+            raise FetcherError(f"微信读书接口请求失败 {path}: {type(exc).__name__}") from exc
         if response.status_code in {401, 403}:
             raise AuthExpiredError(
                 f"HTTP {response.status_code}: 登录状态可能已失效"

@@ -129,6 +129,8 @@ def _fetch_articles(
             record = store.get_record()
             refreshed = auth_client.refresh(record)
             store.save_record(refreshed)
+        except RiskControlError:
+            raise
         except (WeReadAuthError, FetcherError) as exc:
             raise AuthExpiredError(f"续期失败：{exc}") from exc
         client = _make_client(config, store, record=refreshed)

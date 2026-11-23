@@ -15,6 +15,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import requests
 
 from app import db as dbmod
 from app import sync
@@ -403,6 +404,42 @@ def test_fetch_articles_raises_when_refresh_fails(tmp_path: Path, monkeypatch) -
 
     assert "续期失败" in str(info.value)
     assert store.saved == []
+
+
+@pytest.mark.parametrize("status, payload", [(429, None), (403, {"errcode": -2041})])
+def test_sync_preserves_risk_control_during_refresh(tmp_path, monkeypatch, status, payload):
+    config = make_config(tmp_path)
+    store = FakeStore(WeReadCredentials(
+        vid="1", accessToken="old", refreshToken="refresh", deviceId="test-device",
+    ))
+
+    def get(*args, **kwargs):
+        return SimpleNamespace(status_code=401)
+
+    def post(*args, **kwargs):
+        return SimpleNamespace(status_code=status, json=lambda: payload)
+
+    monkeypatch.setattr(requests.Session, "get", get)
+    monkeypatch.setattr(requests.Session, "post", post)
+    monkeypatch.setattr(sync, "shared_limiter", lambda _: SimpleNamespace(wait=lambda: None))
+    stats = sync.sync_account(config, "MP_WXS_1", store=store)
+    assert stats.status == account_issue(config) == "risk_control"
+    assert not store.saved
+
+
+def test_sync_classifies_read_timeout_as_fetch_error(tmp_path, monkeypatch):
+    config = make_config(tmp_path)
+    store = FakeStore(WeReadCredentials(vid="1", accessToken="old"))
+
+    def get(*args, **kwargs):
+        raise requests.Timeout("not for display")
+
+    monkeypatch.setattr(requests.Session, "get", get)
+    monkeypatch.setattr(sync, "shared_limiter", lambda _: SimpleNamespace(wait=lambda: None))
+    stats = sync.sync_account(config, "MP_WXS_1", store=store)
+    assert stats.status == "error"
+    assert "Timeout" in stats.message
+    assert "not for display" not in stats.message
 
 
 # ---------------------------------------------------------------- run_once
