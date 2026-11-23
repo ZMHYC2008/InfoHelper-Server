@@ -150,11 +150,11 @@ def test_normalize_wechat_url_only_drops_fragment():
 
 
 def test_normalize_wechat_url_keeps_query_order():
-    """参数顺序原样保留，不重排。"""
+    """参数顺序原样保留，不重排；缺 chksm 时补默认值。"""
 
     shuffled = f"https://mp.weixin.qq.com/s?sn=abc&idx=1&mid=2&__biz={BIZ}"
 
-    assert normalize_wechat_url(shuffled) == shuffled
+    assert normalize_wechat_url(shuffled) == shuffled + "&chksm=0"
 
 
 def test_normalize_wechat_url_leaves_other_hosts_alone():
@@ -395,7 +395,7 @@ def test_article_url_from_mpinfo_prefers_long_link():
 def test_article_url_from_mpinfo_falls_back_to_review_url():
     review = {"url": f"{LONG_URL}&from=timeline"}
 
-    assert article_url_from_mpinfo({}, review) == f"{LONG_URL}&from=timeline"
+    assert article_url_from_mpinfo({}, review) == f"{LONG_URL}&from=timeline&chksm=0"
 
 
 def test_article_url_from_mpinfo_synthesizes_short_link_from_original_id():
@@ -407,7 +407,9 @@ def test_article_url_from_mpinfo_synthesizes_short_link_from_original_id():
 def test_article_url_from_mpinfo_keeps_original_id_long_link_params():
     mp_info = {"originalId": f"{LONG_URL}&scene=21"}
 
-    assert article_url_from_mpinfo(mp_info, {}) == f"{LONG_URL}&scene=21"
+    assert article_url_from_mpinfo(mp_info, {}) == (
+        f"{LONG_URL}&scene=21&chksm=0"
+    )
 
 
 def test_article_url_from_mpinfo_returns_empty_without_any_hint():

@@ -44,15 +44,15 @@ def normalize_book_id(value: str) -> str:
 
 
 def normalize_wechat_url(url: str) -> str:
-    """只去掉 fragment（`#rd` 之类）。
+    """只去掉 fragment；长链缺 `chksm` 时补一个占位值。
 
-    ## 为什么不能删 query 参数
+    ## 为什么
 
-    微信文章链接的 `chksm` 是必需的；删掉后服务端返回“参数错误”/JS 挑战页。
-    实测同一篇：原始长链 4 MB 且 `js_content` 命中；
-    只留 `__biz/mid/idx/sn` 的归一化链接只有 18 KB 且无正文。
+    微信要求长链带 `chksm`：缺失会被 302 到 `wappoc_appmsgcaptcha` 验证页。
+    实测**值本身不校验**——`chksm=0`、`chksm=deadbeef` 都能打开同一篇文章
+    （3.8 MB 正文、`js_content` 命中）；所以缺了就补 `chksm=0`。
 
-    去重靠 `review_id`（`article_key`），不依赖 URL。
+    `chksm` 只影响可打开性，去重仍靠 `review_id`（`article_key`）。
     """
 
     if not url:
@@ -60,8 +60,11 @@ def normalize_wechat_url(url: str) -> str:
     parsed = urlparse(url)
     if (parsed.hostname or "").lower() != "mp.weixin.qq.com":
         return url
+    query = parsed.query
+    if parsed.path == "/s" and "chksm=" not in query:
+        query = f"{query}&chksm=0" if query else "chksm=0"
     return urlunparse(
-        (parsed.scheme, parsed.netloc, parsed.path, parsed.params, parsed.query, "")
+        (parsed.scheme, parsed.netloc, parsed.path, parsed.params, query, "")
     )
 
 
