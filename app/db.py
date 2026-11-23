@@ -224,6 +224,17 @@ def _migrate_legacy(conn: sqlite3.Connection) -> None:
         JOIN article_legacy a ON a.id = f.article_id
         JOIN account_legacy ac ON ac.id = a.account_id;
 
+        -- 保留历史最高序号，即使对应的事件已被删除。
+        INSERT INTO sqlite_sequence (name, seq)
+        SELECT 'feed', seq FROM sqlite_sequence
+        WHERE name = 'feed_legacy'
+          AND NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'feed');
+        UPDATE sqlite_sequence
+        SET seq = MAX(seq, COALESCE(
+            (SELECT seq FROM sqlite_sequence WHERE name = 'feed_legacy'), 0
+        ))
+        WHERE name = 'feed';
+
         DROP TABLE feed_legacy;
         DROP TABLE article_legacy;
         DROP TABLE account_legacy;
