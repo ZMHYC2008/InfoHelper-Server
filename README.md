@@ -136,6 +136,9 @@ curl "http://127.0.0.1/v1/sources?channel=site" -H "X-API-Key: <key>"
 
 # 持续轮询（supervisor 会自动启动）
 .\.venv\Scripts\python -m app.sync --loop
+
+# 补历史（手动跑，不进定时任务；按 offset 往前翻 N 页）
+.\.venv\Scripts\python -m app.sync --backfill 5 --book MP_WXS_3073501248
 ```
 
 - 只读 由 `[wechrss].credentials` 指定的本地凭证（默认 `data/credentials.json`）；扫码登录与续期可更新它。
@@ -416,7 +419,7 @@ access_token = "你的 Gitee token"
 .\.venv\Scripts\python -m pytest
 ```
 
-当前 239 个测试全部通过（2026-11-23，内化 + 控制台）。
+当前 272 个测试全部通过（2026-11-23，内化 + 控制台 + GPT 优化轮）。
 
 ## 日志
 
