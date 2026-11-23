@@ -162,31 +162,39 @@ item 结构（`/v1/posts`）：
 - `/v1/articles` 的 item 仍带 `seq`，外层只给 `account_key`。
 - `/v1/posts` 列表不返回正文；正文由客户端抓。
 
-## 6. 当前状态（2026-11-23 21:55）
+## 6. 当前状态（2026-11-23 22:40）
 
-- 数据库迁移完成（v3）：11 account / 364 article / 615 feed，`feed.seq` 原值保留。
+- 数据库（v3）：**30 account / 859 article / 1110 feed**；官网 630（含全部 19 个学院 +
+  3 个校级部门，25 个来源），微信 229。`feed.seq` 原值保留。
 - 微信内化完成：`app/wechat/` + `app/sync.py`，wechrss 进程/DB/ingest/enrich 全部移除。
-- 测试：**285 passed**（v3 模型 + 客户端契约收敛）。
-- **微信登录态已恢复**（用户扫码）：`app.sync --once --book ...` 返回
-  `status=ok received=5 new=0`。之前 401 的真实原因是内化时漏了 eink 的
-  `version_headers`，已修。
-- 服务当前未运行；上次发布地址 `http://j33634bb.natappfree.cc`。
+- 测试：**285 passed**。
+- **服务在跑**：supervisor 于 22:22:29 重启（最新代码），
+  `http://127.0.0.1/healthz` 与 `http://127.0.0.1:8001/` 均 200，
+  natapp `http://j33634bb.natappfree.cc` 在线。
+- **微信登录态已恢复**（用户扫码）；风控门闩仍暂停到 2026-11-24 03:11，
+  期间同步/补全都 409，确认恢复后 `--resume` 或控制台解除。
+- **URL 修复**：`normalize_wechat_url` 只去 fragment，保留 `chksm` 等参数
+  （删参数会让微信返回“参数错误/JS 挑战页”，实测原始 4 MB 正文 vs 归一化 18 KB）。
+  `tools/repair_urls.py` 从 wechrss 旧库回填 23 条；微信 229 篇里目前 13 篇带
+  `chksm`，其余旧 URL 旧库没有原始值，等恢复后用 `review_single` 重抓。
+- **账号头像**：官网 3 个已抓（`data/avatars/site_*.png|ico`）；微信 8 个
+  走文章页方案，当前全部 `blocked`（重定向 `wappoc_appmsgcaptcha`），
+  恢复后重跑 `python tools/fetch_avatars.py --wechat`。
+- **控制台**（`http://127.0.0.1:8001/`）：总览 / 账号 / 文章 / 抓取与登录 /
+  设置 / 请求治理 / 日志 / 配置；全局周期与禁止时段在「设置」，
+  每号周期/时段/下次抓取在「账号」；说明见
+  [`account-scheduling.md`](account-scheduling.md)（控制台 `/docs/...` 可读）。
 - **客户端契约在服务端**：`docs/android-kmp-terminal-guide.md` 已更新到
-  `id` + `source_key` + `GET /v1/accounts`；`AndroidAPP` 仓库没有动
-  （我们不直接管客户端）。
-- **账号头像**：官网 3 个已抓（`data/avatars/site_*.png|ico`），
-  `account.avatar_url` 已填；微信 8 个等风控恢复后跑
-  `python tools/fetch_avatars.py --wechat`。
+  `id` + `source_key` + `GET /v1/accounts`；`AndroidAPP` 仓库没有动。
 - **抓取控制（v3）**：账号 `next_sync_at` + `sync_interval_minutes` +
   `quiet_hours`；0/空表示继承全局 `[sync]` 默认（周期 360、时段空）。
-  `run_forever` 每 60s 只做本地到期检查，只同步 due 的号。
+  `run_forever` 每 60s 只做本地到期检查，只同步 due 的号；官网走独立 worker。
 - **微信风控（2026-11-23）**：完整分析见 [`wechat-risk-analysis.md`](wechat-risk-analysis.md)。
   - 根因是**调度**：原来每 30s 全量扫所有号，风控后退避 5s→600s 继续打；
     wechrss 是"每源 6 小时 + 风控后持久停机"。
-  - 已加持久停机门闩 `app_meta.risk_pause_until`（当前暂停到 2026-11-24 03:11），
+  - 持久停机门闩 `app_meta.risk_pause_until`（当前到 2026-11-24 03:11），
     后台/控制台/CLI 全部共享；期间不发任何出站请求。
-  - 正常调度改为按账号 `next_sync_at`；风控暂停 `risk_pause_seconds = 21600`；
-    429 会读 `Retry-After`。
+  - 风控暂停 `risk_pause_seconds = 21600`；429 会读 `Retry-After`。
   - 确认上游恢复后，用 `python -m app.sync --resume` 或控制台「解除暂停」。
 
 ## 7. 微信内化：为什么、怎么做的
