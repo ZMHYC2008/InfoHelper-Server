@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+config.toml
+config.toml.bak*
+data/
+logs/
+client_cache.json
+client_state.json
+dist/
+*.log

@@ -1,0 +1,421 @@
+"""配置加载。
+
+为什么用 TOML：
+- 支持注释，方便手动改；
+- Python 3.11+ 标准库自带 tomllib，不需要额外依赖。
+
+约定：
+- 相对路径一律按项目根目录解析，而不是按当前工作目录；
+- 密码、token 只在本地 config.toml 里，不写进代码；
+- 这里只做“读入 + 校验 + 转成不可变对象”，不碰网络和数据库。
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+
+# app/config.py -> app/ -> 项目根目录
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_CONFIG_PATH = PROJECT_ROOT / "config.toml"
+
+
+class ConfigError(Exception):
+    """配置缺失或格式不对。"""
+
+
+@dataclass(frozen=True)
+class ServerConfig:
+    host: str
+    port: int
+
+
+@dataclass(frozen=True)
+class NatappConfig:
+    exe: str
+    authtoken: str
+    log_stdout: bool
+
+
+@dataclass(frozen=True)
+class GiteeConfig:
+    enabled: bool
+    api_base: str
+    owner: str
+    repo: str
+    branch: str
+    path: str
+    access_token: str
+
+
+@dataclass(frozen=True)
+class WechrssConfig:
+    root: Path
+    python: str
+    db: Path
+    credentials: Path
+    host: str
+    port: int
+    web_app: str
+    manage: bool
+    integration_token: str
+    ingest_interval_seconds: int
+    summary_interval_seconds: int
+    url_backfill_interval_seconds: int
+    url_backfill_per_hour: int
+
+
+@dataclass(frozen=True)
+class SealConfig:
+    passphrase: str
+    pbkdf2_iterations: int
+
+
+@dataclass(frozen=True)
+class ClientConfig:
+    api_key: str
+    # 客户端硬编码的期望 service_id，用于校验 /healthz
+    service_id: str
+
+
+@dataclass(frozen=True)
+class SecurityConfig:
+    """请求治理：日志、限流、按 IP 临时封禁。"""
+
+    enabled: bool
+    log_requests: bool
+    # 每个 IP 每分钟的普通 /v1 请求上限
+    requests_per_minute: int
+    # POST /v1/accounts 单独限流：链接解析比读接口贵
+    account_requests_per_minute: int
+    # 窗口内累计 401 达到这个次数就封禁
+    unauthorized_limit: int
+    unauthorized_window_seconds: int
+    ban_seconds: int
+    log_retention_days: int
+
+
+@dataclass(frozen=True)
+class SiteConfig:
+    """个人静态网站：挂在 `/`，不影响 `/healthz` 和 `/v1`。"""
+
+    enabled: bool
+    index: Path
+
+
+@dataclass(frozen=True)
+class HduSiteConfig:
+    """学校官网渠道（`channel="site"`）。
+
+    ## 为什么叫 hdusite 不叫 site
+
+    `[site]` 已经被「个人静态网站」占了（根路径返回 HTML）。
+    两个都叫 site 会让人以为是一件事。
+
+    ## college 放在配置里
+
+    现在是单用户场景（服务端跑在自己电脑上），所以"用户选哪个学院"
+    存在配置文件里。将来要多用户时，这里会改成读订阅表 ——
+    那时 `college` 字段就没用了，但保留它不碍事。
+    """
+
+    enabled: bool
+    # 用户选的学院。空 = 只抓校级公共栏目。
+    college: str
+    # 抓取间隔（秒）。官网更新以"天"为单位，30 分钟足够。
+    interval_seconds: int
+
+
+
+@dataclass(frozen=True)
+class PathsConfig:
+    data_dir: Path
+    state_file: Path
+    db_file: Path
+    log_dir: Path
+
+
+@dataclass(frozen=True)
+class AppConfig:
+    server: ServerConfig
+    natapp: NatappConfig
+    gitee: GiteeConfig
+    wechrss: WechrssConfig
+    seal: SealConfig
+    client: ClientConfig
+    security: SecurityConfig
+    site: SiteConfig
+    paths: PathsConfig
+    # 放最后并带默认值：老配置和测试里手写 AppConfig 时不必关心它
+    hdusite: HduSiteConfig = field(
+        default_factory=lambda: HduSiteConfig(
+            enabled=False, college="", interval_seconds=1800
+        )
+    )
+
+
+def _section(raw: dict, name: str) -> dict:
+    value = raw.get(name)
+    if not isinstance(value, dict):
+        raise ConfigError(f"缺少 [{name}] 配置段")
+    return value
+
+
+def _require(section: dict, section_name: str, key: str, expected: type):
+    if key not in section:
+        raise ConfigError(f"[{section_name}] 缺少字段 {key}")
+    value = section[key]
+    if not isinstance(value, expected):
+        raise ConfigError(
+            f"[{section_name}].{key} 类型不对：期望 {expected.__name__}，实际 {type(value).__name__}"
+        )
+    return value
+
+
+def _resolve_path(value: str) -> Path:
+    path = Path(value)
+    if not path.is_absolute():
+        path = PROJECT_ROOT / path
+    return path.resolve()
+
+
+def _check_secret(value: str, field: str) -> None:
+    if not value or value == "REPLACE_ME":
+        raise ConfigError(f"{field} 还没填。请打开 config.toml 修改。")
+
+
+def load_config(path: str | Path | None = None) -> AppConfig:
+    """读取并校验配置文件。出错时抛 ConfigError，信息尽量指出是哪一项。"""
+
+    config_path = Path(path).resolve() if path else DEFAULT_CONFIG_PATH
+    if not config_path.exists():
+        raise ConfigError(
+            f"找不到配置文件：{config_path}\n"
+            f"请先复制 config.example.toml 为 config.toml，并填写必要字段。"
+        )
+
+    try:
+        with config_path.open("rb") as f:
+            raw = tomllib.load(f)
+    except tomllib.TOMLDecodeError as exc:
+        raise ConfigError(f"配置文件不是合法的 TOML：{exc}") from exc
+
+    server_raw = _section(raw, "server")
+    natapp_raw = _section(raw, "natapp")
+    gitee_raw = _section(raw, "gitee")
+    wechrss_raw = _section(raw, "wechrss")
+    seal_raw = _section(raw, "seal")
+    client_raw = _section(raw, "client")
+    security_raw = _section(raw, "security")
+    paths_raw = _section(raw, "paths")
+
+    port = _require(server_raw, "server", "port", int)
+    if not 1 <= port <= 65535:
+        raise ConfigError(f"[server].port 必须在 1~65535 之间，当前是 {port}")
+
+    authtoken = _require(natapp_raw, "natapp", "authtoken", str)
+    _check_secret(authtoken, "[natapp].authtoken")
+
+    passphrase = _require(seal_raw, "seal", "passphrase", str)
+    _check_secret(passphrase, "[seal].passphrase")
+    if len(passphrase) < 8:
+        raise ConfigError("[seal].passphrase 太短，至少 8 个字符")
+
+    iterations = _require(seal_raw, "seal", "pbkdf2_iterations", int)
+    if iterations < 10000:
+        raise ConfigError("[seal].pbkdf2_iterations 太小，至少 10000")
+
+    api_key = _require(client_raw, "client", "api_key", str)
+    _check_secret(api_key, "[client].api_key")
+
+    client_service_id = _require(client_raw, "client", "service_id", str)
+    _check_secret(client_service_id, "[client].service_id")
+
+    security_enabled = _require(security_raw, "security", "enabled", bool)
+    security_log = _require(security_raw, "security", "log_requests", bool)
+    requests_per_minute = _require(
+        security_raw, "security", "requests_per_minute", int
+    )
+    if requests_per_minute < 1:
+        raise ConfigError("[security].requests_per_minute 必须大于 0")
+    account_requests_per_minute = _require(
+        security_raw, "security", "account_requests_per_minute", int
+    )
+    if account_requests_per_minute < 1:
+        raise ConfigError(
+            "[security].account_requests_per_minute 必须大于 0"
+        )
+    unauthorized_limit = _require(
+        security_raw, "security", "unauthorized_limit", int
+    )
+    if unauthorized_limit < 1:
+        raise ConfigError("[security].unauthorized_limit 必须大于 0")
+    unauthorized_window = _require(
+        security_raw, "security", "unauthorized_window_seconds", int
+    )
+    if unauthorized_window < 10:
+        raise ConfigError(
+            "[security].unauthorized_window_seconds 不能小于 10 秒"
+        )
+    ban_seconds = _require(security_raw, "security", "ban_seconds", int)
+    if ban_seconds < 60:
+        raise ConfigError("[security].ban_seconds 不能小于 60 秒")
+    log_retention_days = _require(
+        security_raw, "security", "log_retention_days", int
+    )
+    if log_retention_days < 1:
+        raise ConfigError("[security].log_retention_days 必须大于 0")
+
+    # 个人网站是可选段：老配置没有 [site] 也能正常启动
+    site_raw = raw.get("site", {})
+    if not isinstance(site_raw, dict):
+        raise ConfigError("[site] 必须是配置段")
+    site_enabled = site_raw.get("enabled", False)
+    if not isinstance(site_enabled, bool):
+        raise ConfigError("[site].enabled 必须是布尔值")
+    site_index_raw = site_raw.get("index", "")
+    if not isinstance(site_index_raw, str):
+        raise ConfigError("[site].index 必须是字符串路径")
+    if site_enabled:
+        if not site_index_raw.strip():
+            raise ConfigError("[site].index 不能为空（启用个人网站时）")
+        # 不在配置加载阶段要求文件存在：文件被临时移走时，
+        # API/终端仍然应该能启动；路由会返回 404。
+        site_index = _resolve_path(site_index_raw)
+    else:
+        site_index = (
+            _resolve_path(site_index_raw)
+            if site_index_raw.strip()
+            else (PROJECT_ROOT / "site" / "index.html")
+        )
+
+    gitee_enabled = _require(gitee_raw, "gitee", "enabled", bool)
+    if gitee_enabled:
+        _check_secret(_require(gitee_raw, "gitee", "owner", str), "[gitee].owner")
+        _check_secret(_require(gitee_raw, "gitee", "repo", str), "[gitee].repo")
+        _check_secret(_require(gitee_raw, "gitee", "access_token", str), "[gitee].access_token")
+
+    ingest_interval = _require(wechrss_raw, "wechrss", "ingest_interval_seconds", int)
+    if ingest_interval < 5:
+        raise ConfigError("[wechrss].ingest_interval_seconds 不能小于 5 秒")
+
+    wechrss_port = _require(wechrss_raw, "wechrss", "port", int)
+    if not 1 <= wechrss_port <= 65535:
+        raise ConfigError(
+            f"[wechrss].port 必须在 1~65535 之间，当前是 {wechrss_port}"
+        )
+
+    integration_token = _require(wechrss_raw, "wechrss", "integration_token", str)
+    _check_secret(integration_token, "[wechrss].integration_token")
+
+    summary_interval = _require(
+        wechrss_raw, "wechrss", "summary_interval_seconds", int
+    )
+    if summary_interval < 0:
+        raise ConfigError("[wechrss].summary_interval_seconds 不能为负数")
+
+    backfill_interval = _require(
+        wechrss_raw, "wechrss", "url_backfill_interval_seconds", int
+    )
+    if backfill_interval < 1:
+        raise ConfigError("[wechrss].url_backfill_interval_seconds 不能小于 1 秒")
+
+    backfill_per_hour = _require(
+        wechrss_raw, "wechrss", "url_backfill_per_hour", int
+    )
+    if backfill_per_hour < 1:
+        raise ConfigError("[wechrss].url_backfill_per_hour 必须大于 0")
+
+    # [hdusite] 是可选段：老配置没有它也能启动（默认关闭）
+    hdusite_raw = raw.get("hdusite", {})
+    if not isinstance(hdusite_raw, dict):
+        raise ConfigError("[hdusite] 必须是配置段")
+    hdusite_enabled = hdusite_raw.get("enabled", True)
+    if not isinstance(hdusite_enabled, bool):
+        raise ConfigError("[hdusite].enabled 必须是布尔值")
+    hdusite_college = hdusite_raw.get("college", "")
+    if not isinstance(hdusite_college, str):
+        raise ConfigError("[hdusite].college 必须是字符串")
+    hdusite_interval = hdusite_raw.get("interval_seconds", 1800)
+    if not isinstance(hdusite_interval, int) or hdusite_interval < 60:
+        raise ConfigError("[hdusite].interval_seconds 必须是不小于 60 的整数")
+
+    # 校验学院名：拼错了直接报错，别等跑起来才发现一个都没抓
+    hdusite_college = hdusite_college.strip()
+    if hdusite_college:
+        from app.hdusite.sources import COLLEGES
+
+        if hdusite_college not in COLLEGES:
+            raise ConfigError(
+                f"[hdusite].college = {hdusite_college!r} 不是已知学院；"
+                f"可用值：{', '.join(COLLEGES)}"
+            )
+
+    return AppConfig(
+        server=ServerConfig(
+            host=_require(server_raw, "server", "host", str),
+            port=port,
+        ),
+        natapp=NatappConfig(
+            exe=_require(natapp_raw, "natapp", "exe", str),
+            authtoken=authtoken,
+            log_stdout=_require(natapp_raw, "natapp", "log_stdout", bool),
+        ),
+        gitee=GiteeConfig(
+            enabled=gitee_enabled,
+            api_base=_require(gitee_raw, "gitee", "api_base", str).rstrip("/"),
+            owner=gitee_raw.get("owner", ""),
+            repo=gitee_raw.get("repo", ""),
+            branch=gitee_raw.get("branch", "master"),
+            path=gitee_raw.get("path", "endpoint.json"),
+            access_token=gitee_raw.get("access_token", ""),
+        ),
+        wechrss=WechrssConfig(
+            root=_resolve_path(_require(wechrss_raw, "wechrss", "root", str)),
+            python=str(
+                _resolve_path(_require(wechrss_raw, "wechrss", "python", str))
+            ),
+            db=_resolve_path(_require(wechrss_raw, "wechrss", "db", str)),
+            credentials=_resolve_path(
+                _require(wechrss_raw, "wechrss", "credentials", str)
+            ),
+            host=_require(wechrss_raw, "wechrss", "host", str),
+            port=wechrss_port,
+            web_app=_require(wechrss_raw, "wechrss", "web_app", str),
+            manage=_require(wechrss_raw, "wechrss", "manage", bool),
+            integration_token=integration_token,
+            ingest_interval_seconds=ingest_interval,
+            summary_interval_seconds=summary_interval,
+            url_backfill_interval_seconds=backfill_interval,
+            url_backfill_per_hour=backfill_per_hour,
+        ),
+        seal=SealConfig(
+            passphrase=passphrase,
+            pbkdf2_iterations=iterations,
+        ),
+        client=ClientConfig(api_key=api_key, service_id=client_service_id),
+        security=SecurityConfig(
+            enabled=security_enabled,
+            log_requests=security_log,
+            requests_per_minute=requests_per_minute,
+            account_requests_per_minute=account_requests_per_minute,
+            unauthorized_limit=unauthorized_limit,
+            unauthorized_window_seconds=unauthorized_window,
+            ban_seconds=ban_seconds,
+            log_retention_days=log_retention_days,
+        ),
+        site=SiteConfig(enabled=site_enabled, index=site_index),
+        hdusite=HduSiteConfig(
+            enabled=hdusite_enabled,
+            college=hdusite_college,
+            interval_seconds=hdusite_interval,
+        ),
+        paths=PathsConfig(
+            data_dir=_resolve_path(_require(paths_raw, "paths", "data_dir", str)),
+            state_file=_resolve_path(_require(paths_raw, "paths", "state_file", str)),
+            db_file=_resolve_path(_require(paths_raw, "paths", "db_file", str)),
+            log_dir=_resolve_path(_require(paths_raw, "paths", "log_dir", str)),
+        ),
+    )

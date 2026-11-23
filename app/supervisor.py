@@ -1,0 +1,680 @@
+"""supervisor：把 wechrss、本地服务、入库、natapp、地址发布串起来。
+
+进程模型：
+
+```text
+supervisor (run.py)
+├── wechrss web_app.py       # 复用已运行的，或由我们启动
+├── python -m app.ingest     # 入库 worker（只读 wechrss DB）
+├── python -m app.server     # 本地 HTTP 服务
+└── natapp.exe               # 内网穿透客户端，stdout 被 supervisor 读取
+```
+
+为什么不把 uvicorn 放在同一个进程：
+- 子进程隔离更干净，重启/信号互不影响；
+- supervisor 只需要通过 HTTP 和日志跟它们交互。
+
+状态机：
+- natapp 输出 `status=online` + `forwarding` → 公网 /healthz 校验 service_id
+  → 通过才加密并发布到 Gitee；失败就退避重试，不发布死地址。
+- `reconnecting` / `disconnected` → 保留上次发布的地址，等新地址。
+- 致命错误（token_invalid、tunnel_banned 等）→ 停止，不反复重试。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import BinaryIO
+
+import httpx
+
+from app.config import PROJECT_ROOT, AppConfig
+from app.crypto import seal
+from app.natapp_parser import (
+    NatappParseError,
+    NatappStatus,
+    decode_line,
+    parse_status_line,
+)
+from app.publisher import PublishError, Publisher
+from app.state import State, save_state
+from app.wechrss_manager import WechrssManager
+
+CHINA_TZ = timezone(timedelta(hours=8))
+logger = logging.getLogger("infohelper.supervisor")
+
+# 这些是“再试也没用”的业务错误，应立即停止
+FATAL_REASONS = {
+    "token_invalid",
+    "tunnel_banned",
+    "traffic_exhausted",
+    "tunnel_expired",
+    "arrears",
+    "trial_ended",
+    "already_registered",
+}
+
+
+def build_document(api_base: str) -> dict:
+    """构造要放进公告栏的明文文档。
+
+    只放地址：service_id 由客户端硬编码，用来校验 /healthz。
+    """
+
+    return {"api_base": api_base.rstrip("/")}
+
+
+def publish_key(document: dict | None) -> str | None:
+    """用于判断“地址有没有变”的键。"""
+
+    if not isinstance(document, dict):
+        return None
+    api_base = document.get("api_base")
+    if not isinstance(api_base, str):
+        return None
+    return api_base.rstrip("/")
+
+
+async def verify_public_endpoint(
+    api_base: str,
+    expected_service_id: str,
+    *,
+    attempts: int = 3,
+    timeout: float = 5.0,
+    client: httpx.AsyncClient | None = None,
+) -> bool:
+    """通过公网地址请求 /healthz，确认返回的 service_id 是自己。"""
+
+    url = api_base.rstrip("/") + "/healthz"
+    owns_client = client is None
+    if client is None:
+        client = httpx.AsyncClient(timeout=timeout)
+
+    try:
+        for attempt in range(1, attempts + 1):
+            try:
+                response = await client.get(url)
+                if response.status_code == 200:
+                    data = response.json()
+                    if data.get("ok") is True and data.get("service_id") == expected_service_id:
+                        return True
+                    logger.warning(
+                        "公网 /healthz 返回了意外的 service_id：%s",
+                        data.get("service_id"),
+                    )
+                else:
+                    logger.warning("公网 /healthz 返回 HTTP %s", response.status_code)
+            except (httpx.HTTPError, ValueError) as exc:
+                # ValueError 包括“返回的不是 JSON”（比如隧道插了广告页）
+                logger.warning("公网 /healthz 第 %d 次失败：%s", attempt, exc)
+
+            if attempt < attempts:
+                await asyncio.sleep(min(2 ** (attempt - 1), 5))
+
+        return False
+    finally:
+        if owns_client:
+            await client.aclose()
+
+
+class Supervisor:
+    def __init__(
+        self,
+        config: AppConfig,
+        state: State,
+        publisher: Publisher,
+        config_path: Path,
+        force_publish: bool = False,
+    ):
+        self.config = config
+        self.state = state
+        self.publisher = publisher
+        self.config_path = config_path
+
+        self.shutdown_event = asyncio.Event()
+        self.server_proc: asyncio.subprocess.Process | None = None
+        self.natapp_proc: asyncio.subprocess.Process | None = None
+        self.server_monitor: asyncio.Task | None = None
+        self.publish_task: asyncio.Task | None = None
+
+        self.wechrss = WechrssManager(config.wechrss, config.paths.log_dir)
+        self.wechrss_monitor: asyncio.Task | None = None
+        self.ingest_proc: asyncio.subprocess.Process | None = None
+        self.ingest_log: BinaryIO | None = None
+        self.ingest_monitor: asyncio.Task | None = None
+
+        self.enrich_proc: asyncio.subprocess.Process | None = None
+        self.enrich_log: BinaryIO | None = None
+        self.enrich_monitor: asyncio.Task | None = None
+
+        # 学校官网渠道的抓取 worker
+        self.site_proc: asyncio.subprocess.Process | None = None
+        self.site_log: BinaryIO | None = None
+        self.site_monitor: asyncio.Task | None = None
+
+        # AI 标注**不在服务端做** —— 用用户自己的 DeepSeek key 在客户端跑。
+        # 服务端只提供文章来源与告知。见 docs/architecture-correction.md。
+
+        self.publish_generation = 0
+        self.publish_lock = asyncio.Lock()
+        # force_publish 用于“换了 Gitee 仓库/补传”时忽略旧记录
+        self.published_key = None if force_publish else publish_key(state.last_published)
+
+    # ---------- 生命周期 ----------
+
+    async def run(self) -> None:
+        try:
+            await self._start_wechrss()
+            self.wechrss_monitor = asyncio.create_task(
+                self._monitor_wechrss(), name="wechrss-monitor"
+            )
+
+            await self._start_ingest()
+            self.ingest_monitor = asyncio.create_task(
+                self._monitor_ingest(), name="ingest-monitor"
+            )
+
+            await self._start_enrich()
+            self.enrich_monitor = asyncio.create_task(
+                self._monitor_enrich(), name="enrich-monitor"
+            )
+
+            await self._start_site()
+            self.site_monitor = asyncio.create_task(
+                self._monitor_site(), name="site-monitor"
+            )
+
+            await self._start_server()
+            if not await self._wait_for_local_health():
+                logger.error("本地服务没有就绪，退出")
+                return
+
+            self.server_monitor = asyncio.create_task(
+                self._monitor_server(), name="server-monitor"
+            )
+            await self._run_natapp_forever()
+        finally:
+            await self._stop_children()
+
+    async def _start_wechrss(self) -> None:
+        ok = await self.wechrss.ensure_running()
+        if not ok:
+            logger.warning("wechrss 未就绪；入库 worker 会重试")
+
+    async def _monitor_wechrss(self) -> None:
+        while not self.shutdown_event.is_set():
+            try:
+                await asyncio.wait_for(self.shutdown_event.wait(), timeout=30)
+                return
+            except asyncio.TimeoutError:
+                pass
+
+            if await self.wechrss.health() is not None:
+                continue
+
+            logger.warning("wechrss 健康检查失败，尝试恢复")
+            await self.wechrss.ensure_running()
+
+    async def _start_ingest(self) -> None:
+        log_dir = self.config.paths.log_dir
+        log_dir.mkdir(parents=True, exist_ok=True)
+
+        if self.ingest_log is not None:
+            self.ingest_log.close()
+
+        self.ingest_log = open(log_dir / "ingest.log", "ab", buffering=0)
+        cmd = [
+            sys.executable,
+            "-m",
+            "app.ingest",
+            "--loop",
+            "--config",
+            str(self.config_path),
+        ]
+        logger.info("启动入库 worker：%s", " ".join(cmd))
+
+        try:
+            self.ingest_proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                cwd=str(PROJECT_ROOT),
+                stdout=self.ingest_log,
+                stderr=asyncio.subprocess.STDOUT,
+            )
+        except (FileNotFoundError, OSError) as exc:
+            logger.error("无法启动入库 worker：%s", exc)
+            self.ingest_proc = None
+
+    async def _monitor_ingest(self) -> None:
+        while not self.shutdown_event.is_set():
+            proc = self.ingest_proc
+            if proc is None:
+                return
+
+            code = await proc.wait()
+            if self.shutdown_event.is_set():
+                return
+
+            logger.error("入库 worker 退出（code=%s），5 秒后重启", code)
+            await asyncio.sleep(5)
+            if self.shutdown_event.is_set():
+                return
+
+            await self._start_ingest()
+
+    async def _start_enrich(self) -> None:
+        if self.config.wechrss.summary_interval_seconds <= 0:
+            logger.info("摘要后台补全已关闭（summary_interval_seconds<=0）")
+            return
+
+        log_dir = self.config.paths.log_dir
+        log_dir.mkdir(parents=True, exist_ok=True)
+
+        if self.enrich_log is not None:
+            self.enrich_log.close()
+
+        self.enrich_log = open(log_dir / "enrich.log", "ab", buffering=0)
+        cmd = [
+            sys.executable,
+            "-m",
+            "app.enrich",
+            "--daemon",
+            "--config",
+            str(self.config_path),
+        ]
+        logger.info("启动摘要补全 worker：%s", " ".join(cmd))
+
+        try:
+            self.enrich_proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                cwd=str(PROJECT_ROOT),
+                stdout=self.enrich_log,
+                stderr=asyncio.subprocess.STDOUT,
+            )
+        except (FileNotFoundError, OSError) as exc:
+            logger.error("无法启动摘要补全 worker：%s", exc)
+            self.enrich_proc = None
+
+    async def _monitor_enrich(self) -> None:
+        while not self.shutdown_event.is_set():
+            proc = self.enrich_proc
+            if proc is None:
+                return
+
+            code = await proc.wait()
+            if self.shutdown_event.is_set():
+                return
+
+            logger.error("摘要补全 worker 退出（code=%s），5 秒后重启", code)
+            await asyncio.sleep(5)
+            if self.shutdown_event.is_set():
+                return
+
+            await self._start_enrich()
+
+    async def _start_site(self) -> None:
+        """启动学校官网抓取 worker。
+
+        ## 为什么独立成一个进程
+
+        它和 wechrss 的入库 worker 完全独立：数据源不同（HTTP vs 本地 SQLite）、
+        失败模式不同（官网挂了不影响微信）。合成一个进程的话，
+        一边出问题会拖死另一边。
+
+        ## 学院怎么定
+
+        从配置 `[hdusite].college` 读。空表示只抓校级公共栏目。
+        以后支持多用户时，这里会改成"读订阅表"。
+        """
+        college = self.config.hdusite.college
+        interval = self.config.hdusite.interval_seconds
+
+        if not self.config.hdusite.enabled:
+            logger.info("[hdusite].enabled = false，跳过官网抓取")
+            return
+
+        log_dir = self.config.paths.log_dir
+        log_dir.mkdir(parents=True, exist_ok=True)
+
+        if self.site_log is not None:
+            self.site_log.close()
+
+        self.site_log = open(log_dir / "hdusite.log", "ab", buffering=0)
+        cmd = [
+            sys.executable,
+            "-m",
+            "app.hdusite.cli",
+            "--loop",
+            "--interval",
+            str(interval),
+            "--config",
+            str(self.config_path),
+        ]
+        if college:
+            cmd.extend(["--college", college])
+
+        logger.info(
+            "启动官网抓取 worker：%s（学院=%s，间隔=%ds）",
+            " ".join(cmd),
+            college or "(仅公共栏目)",
+            interval,
+        )
+
+        try:
+            self.site_proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                cwd=str(PROJECT_ROOT),
+                stdout=self.site_log,
+                stderr=asyncio.subprocess.STDOUT,
+            )
+        except (FileNotFoundError, OSError) as exc:
+            logger.error("无法启动官网抓取 worker：%s", exc)
+            self.site_proc = None
+
+    async def _monitor_site(self) -> None:
+        while not self.shutdown_event.is_set():
+            proc = self.site_proc
+            if proc is None:
+                return
+
+            code = await proc.wait()
+            if self.shutdown_event.is_set():
+                return
+
+            logger.error("官网抓取 worker 退出（code=%s），10 秒后重启", code)
+            await asyncio.sleep(10)
+            if self.shutdown_event.is_set():
+                return
+
+            await self._start_site()
+
+    async def _start_server(self) -> None:
+        cmd = [
+            sys.executable,
+            "-m",
+            "app.server",
+            "--config",
+            str(self.config_path),
+        ]
+        logger.info("启动本地服务：%s", " ".join(cmd))
+        try:
+            self.server_proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                cwd=str(PROJECT_ROOT),
+                stdout=None,
+                stderr=None,
+            )
+        except (FileNotFoundError, OSError) as exc:
+            logger.error("无法启动本地服务：%s", exc)
+            self.shutdown_event.set()
+
+    async def _wait_for_local_health(self, timeout: float = 20.0) -> bool:
+        host = self.config.server.host
+        if host in ("0.0.0.0", "::"):
+            host = "127.0.0.1"
+        url = f"http://{host}:{self.config.server.port}/healthz"
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+
+        async with httpx.AsyncClient(timeout=2.0) as client:
+            while loop.time() < deadline:
+                if self.shutdown_event.is_set():
+                    return False
+                try:
+                    response = await client.get(url)
+                    if response.status_code == 200:
+                        logger.info("本地服务已就绪：%s", url)
+                        return True
+                except httpx.HTTPError:
+                    pass
+                await asyncio.sleep(0.5)
+
+        logger.error("等待本地服务超时：%s", url)
+        return False
+
+    async def _monitor_server(self) -> None:
+        proc = self.server_proc
+        if proc is None:
+            return
+        code = await proc.wait()
+        if not self.shutdown_event.is_set():
+            logger.error("本地服务退出（code=%s），停止 supervisor", code)
+            self.shutdown_event.set()
+            self._terminate_natapp()
+
+    async def _run_natapp_forever(self) -> None:
+        backoff = 1
+        while not self.shutdown_event.is_set():
+            started = await self._start_natapp()
+            if not started:
+                break
+
+            await self._read_natapp()
+
+            if self.shutdown_event.is_set():
+                break
+
+            logger.warning("natapp 已退出，%d 秒后重启", backoff)
+            try:
+                await asyncio.wait_for(self.shutdown_event.wait(), timeout=backoff)
+                break
+            except asyncio.TimeoutError:
+                pass
+            backoff = min(backoff * 2, 60)
+
+    async def _start_natapp(self) -> bool:
+        args = [self.config.natapp.exe, f"-authtoken={self.config.natapp.authtoken}"]
+        if self.config.natapp.log_stdout:
+            args.append("-log=stdout")
+
+        logger.info("启动 natapp：%s", self.config.natapp.exe)
+        try:
+            self.natapp_proc = await asyncio.create_subprocess_exec(
+                *args,
+                cwd=str(Path(self.config.natapp.exe).resolve().parent),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+            )
+            return True
+        except (FileNotFoundError, OSError) as exc:
+            logger.error("无法启动 natapp：%s", exc)
+            self.shutdown_event.set()
+            return False
+
+    async def _read_natapp(self) -> None:
+        proc = self.natapp_proc
+        if proc is None or proc.stdout is None:
+            return
+
+        while True:
+            raw = await proc.stdout.readline()
+            if not raw:
+                break
+
+            line = decode_line(raw)
+            logger.debug("natapp: %s", line)
+
+            try:
+                status = parse_status_line(line)
+            except NatappParseError as exc:
+                logger.warning("状态行解析失败：%s | %s", exc, line)
+                continue
+
+            if status is not None:
+                await self._handle_status(status)
+
+        await proc.wait()
+
+    async def _handle_status(self, status: NatappStatus) -> None:
+        logger.info(
+            "natapp status=%s forwarding=%s local=%s",
+            status.status,
+            status.forwarding,
+            status.local,
+        )
+
+        if status.status == "online" and status.forwarding:
+            self._schedule_publish(status.forwarding)
+            return
+
+        if status.status == "error":
+            reason = status.values.get("reason", "")
+            fatal = status.values.get("fatal", "").lower() == "true"
+            if fatal or reason in FATAL_REASONS:
+                logger.error("natapp 致命错误：%s", status.values)
+                self.shutdown_event.set()
+                self._terminate_natapp()
+
+    def _terminate_natapp(self) -> None:
+        proc = self.natapp_proc
+        if proc is not None and proc.returncode is None:
+            proc.terminate()
+
+    # ---------- 发布 ----------
+
+    def _schedule_publish(self, api_base: str) -> None:
+        key = publish_key(build_document(api_base))
+        if key == self.published_key:
+            logger.info("地址未变化，跳过发布")
+            return
+
+        self.publish_generation += 1
+        generation = self.publish_generation
+
+        if self.publish_task and not self.publish_task.done():
+            self.publish_task.cancel()
+
+        self.publish_task = asyncio.create_task(
+            self._publish_when_ready(api_base, generation),
+            name="publish",
+        )
+        self.publish_task.add_done_callback(self._on_publish_done)
+
+    @staticmethod
+    def _on_publish_done(task: asyncio.Task) -> None:
+        """避免发布任务里的未捕获异常静默消失。"""
+
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            logger.error(
+                "发布任务异常：%r",
+                exc,
+                exc_info=(type(exc), exc, exc.__traceback__),
+            )
+
+    async def _publish_when_ready(self, api_base: str, generation: int) -> None:
+        # 刚上线时本地服务可能还没通，重试几次再判断
+        delays = [0, 2, 5, 10, 20, 30]
+        for delay in delays:
+            if delay:
+                await asyncio.sleep(delay)
+            if generation != self.publish_generation or self.shutdown_event.is_set():
+                return
+
+            if await verify_public_endpoint(
+                api_base,
+                self.state.service_id,
+                attempts=1,
+                timeout=5.0,
+            ):
+                await self._publish(api_base, generation)
+                return
+
+        logger.error("地址 %s 多次校验失败，暂不发布", api_base)
+
+    async def _publish(self, api_base: str, generation: int) -> None:
+        async with self.publish_lock:
+            # 等锁期间地址可能又变了
+            if generation != self.publish_generation or self.shutdown_event.is_set():
+                return
+
+            document = build_document(api_base)
+            envelope = await asyncio.to_thread(
+                seal,
+                document,
+                self.config.seal.passphrase,
+                self.config.seal.pbkdf2_iterations,
+            )
+            content = json.dumps(envelope, ensure_ascii=False, indent=2) + "\n"
+            message = (
+                "chore: update endpoint "
+                + datetime.now(CHINA_TZ).isoformat(timespec="seconds")
+            )
+
+            try:
+                written = await asyncio.wait_for(
+                    asyncio.to_thread(self.publisher.publish, content, message),
+                    timeout=30,
+                )
+            except asyncio.TimeoutError:
+                logger.error("发布超时（30 秒），跳过本轮")
+                return
+            except PublishError as exc:
+                logger.error("发布失败：%s", exc)
+                return
+
+            # 发布期间地址又变了：不要把旧文档记为已发布
+            if generation != self.publish_generation:
+                return
+
+            if written:
+                logger.info("已发布新地址：%s", api_base)
+            else:
+                logger.info("公告栏内容未变，跳过提交")
+
+            self.state.last_published = document
+            self.published_key = publish_key(document)
+            save_state(self.config.paths.state_file, self.state)
+
+    # ---------- 清理 ----------
+
+    async def _stop_children(self) -> None:
+        if self.publish_task and not self.publish_task.done():
+            self.publish_task.cancel()
+
+        for task in (
+            self.server_monitor,
+            self.wechrss_monitor,
+            self.ingest_monitor,
+            self.enrich_monitor,
+            self.site_monitor,
+        ):
+            if task is not None and not task.done():
+                task.cancel()
+
+        for name, proc in (
+            ("natapp", self.natapp_proc),
+            ("server", self.server_proc),
+            ("ingest", self.ingest_proc),
+            ("enrich", self.enrich_proc),
+            ("hdusite", self.site_proc),
+        ):
+            if proc is None or proc.returncode is not None:
+                continue
+            logger.info("停止 %s ...", name)
+            proc.terminate()
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=5)
+            except asyncio.TimeoutError:
+                logger.warning("%s 没有在 5 秒内退出，强制结束", name)
+                proc.kill()
+
+        if self.ingest_log is not None:
+            self.ingest_log.close()
+            self.ingest_log = None
+
+        if self.enrich_log is not None:
+            self.enrich_log.close()
+            self.enrich_log = None
+
+        if self.site_log is not None:
+            self.site_log.close()
+            self.site_log = None
+
+        await self.wechrss.stop()

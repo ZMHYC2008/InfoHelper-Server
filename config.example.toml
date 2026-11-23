@@ -1,0 +1,106 @@
+# 复制为 config.toml 后填写。
+# config.toml 已在 .gitignore 中，不要提交到任何仓库。
+
+[server]
+# 只绑定本机，由 natapp 转发进来
+host = "127.0.0.1"
+port = 8000
+
+[natapp]
+# natapp.exe 的完整路径
+exe = "C:\\tools\\natapp.exe"
+# 隧道 authtoken，只在本地保存
+authtoken = "REPLACE_ME"
+# 启动时加 -log=stdout，由 supervisor 读取
+log_stdout = true
+
+[gitee]
+# 阶段 1 可以先关闭，用本地文件发布做端到端测试
+enabled = false
+api_base = "https://gitee.com/api/v5"
+owner = "REPLACE_ME"
+repo = "REPLACE_ME"
+branch = "master"
+path = "endpoint.json"
+# 写权限 token，只在本地保存
+access_token = "REPLACE_ME"
+
+[wechrss]
+# wechrss 根目录和它自己的 Python（桥接脚本要用它的 venv）
+root = "E:\\InfoHelper\\wechrss-main"
+python = "E:\\InfoHelper\\wechrss-main\\.venv\\Scripts\\python.exe"
+db = "E:\\InfoHelper\\wechrss-main\\data\\wechat_mp.db"
+credentials = "E:\\InfoHelper\\wechrss-main\\data\\credentials.json"
+
+# wechrss Web 服务监听地址（只在本机）
+host = "127.0.0.1"
+port = 8080
+web_app = "web_app.py"
+
+# true：没在运行时由我们启动；已经在运行时复用；退出只停我们自己启动的
+manage = true
+
+# integration API token；supervisor 启动 wechrss 时通过环境变量注入
+integration_token = "REPLACE_ME"
+
+# 我们的入库轮询间隔（秒）
+ingest_interval_seconds = 30
+
+# 摘要补全间隔（秒/篇）；0 表示不启动后台补全
+summary_interval_seconds = 30
+
+# URL 补全限速
+url_backfill_interval_seconds = 3
+url_backfill_per_hour = 30
+
+[seal]
+# 与客户端硬编码的口令一致
+passphrase = "REPLACE_ME"
+pbkdf2_iterations = 300000
+
+[client]
+# 客户端请求 /v1/* 时带的 API key
+api_key = "REPLACE_ME"
+
+# 客户端校验服务身份用的固定值
+# 服务端首次启动后把 data/state.json 里的 service_id 填到这里，并硬编码到客户端
+service_id = "REPLACE_ME"
+
+[security]
+# 阶段 4：请求日志、限流、按 IP 临时封禁
+enabled = true
+log_requests = true
+
+# 每个 IP 每分钟的普通 /v1 请求上限
+requests_per_minute = 120
+
+# POST /v1/accounts 单独限流（链接解析较贵）
+account_requests_per_minute = 10
+
+# 窗口内累计多少次 401 后临时封禁
+unauthorized_limit = 20
+unauthorized_window_seconds = 600
+ban_seconds = 3600
+
+# 请求日志保留天数
+log_retention_days = 30
+
+[site]
+# 个人静态网站：启用后 natapp 根路径 / 直接返回这个 HTML
+# 不启用时根路径返回一个最小 JSON
+enabled = false
+index = "C:\\Users\\you\\Desktop\\个人网站\\index.html"
+
+[paths]
+data_dir = "data"
+state_file = "data/state.json"
+db_file = "data/info.db"
+log_dir = "logs"
+
+[hdusite]
+# 学校官网渠道（channel="site"）。与上面的 [site]（个人静态网站）无关。
+enabled = true
+# 用户选的学院；留空 = 只抓校级公共栏目
+college = ""
+# 抓取间隔（秒）
+interval_seconds = 1800
