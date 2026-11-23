@@ -113,6 +113,18 @@ curl "http://127.0.0.1/v1/posts/wechat:MP_WXS_123:MP_WXS_123_xxx" -H "X-API-Key:
 - 列表和详情都**不返回正文**，正文由客户端抓取；
 - `stats` 只按渠道计数——分类、概括、记忆都在客户端做。
 
+### 账号清单：`/v1/accounts`
+
+客户端渲染“有哪些账号、叫什么、图标、同步周期”用：
+
+```powershell
+curl "http://127.0.0.1/v1/accounts" -H "X-API-Key: <key>"
+```
+
+返回 `key / channel / kind / name / avatar_url / active / enabled / articles /
+sync_interval_minutes / last_synced_at / next_sync_at`。
+`avatar_url` 是相对路径（如 `/avatars/site_jwc.png`），拼 `api_base` 即可。
+
 ### 来源清单：`/v1/sources`
 
 ```powershell
@@ -159,7 +171,8 @@ integration token 和后台补全字段；暂未删除的旧键会被忽略，�
 ```toml
 [hdusite]
 enabled = true
-college = ""            # 留空 = 只抓校级 3 个部门；填学院名则多抓该学院
+college = ""            # 单选（兼容旧配置）；留空 = 只抓校级 3 个部门
+colleges = []           # 多选学院；非空时优先，如 ["计算机学院", "通信工程学院"]
 interval_seconds = 1800
 ```
 
@@ -308,6 +321,7 @@ local-server/
 │   ├── seal.py           # 加密任意 JSON
 │   ├── unseal.py         # 解密/检查公告栏文件
 │   ├── request_stats.py  # 本机请求统计/封禁 CLI
+│   ├── fetch_avatars.py  # 一次性抓账号头像（官网 favicon / 微信头像）
 │   └── check_*/e2e_*     # 过程脚本（会过期）
 ├── tests/                # pytest（201 个，持续增加）
 ├── docs/

@@ -81,14 +81,17 @@ Gitee 公告栏 endpoint.json（AES-256-GCM，只放 api_base）
 
 - `client/resolver.py` / `client/terminal.py`：示例客户端。
 - `tools/request_stats.py`：请求统计/封禁 CLI。
+- `tools/fetch_avatars.py`：一次性抓账号头像（微信 + 官网 favicon），
+  存 `data/avatars/`，更新 `account.avatar_url`。
 - `tools/build_endpoint.py` / `seal.py` / `unseal.py`：地址加密。
 - `tools/check_*.py`、`tools/e2e_*.py`：过程脚本，会过期。
 
 ## 4. 数据模型（`data/info.db`）
 
 ```sql
-account(channel, account_key, display_name, active, created_at,
-        PRIMARY KEY(channel, account_key))
+account(channel, account_key, display_name, active, enabled, kind,
+        avatar_url, sync_interval_minutes, last_synced_at, next_sync_at,
+        created_at, PRIMARY KEY(channel, account_key))
 
 article(article_key TEXT PRIMARY KEY,   -- "<channel>:<account_key>:<dedupe_key>"
         channel, account_key, dedupe_key,
@@ -131,6 +134,7 @@ request_log(...) / ip_ban(...)               -- 阶段 4，不变
 | GET | `/v1/feed` | 跨来源聚合：`(published_at, article_key)` 复合游标 |
 | GET | `/v1/posts` | 动态流：`id` + `source` |
 | GET | `/v1/posts/{article_key}` | 单条动态（不含正文） |
+| GET | `/v1/accounts` | **账号清单**：key/kind/name/avatar_url/articles/周期/最近与下次同步 |
 | GET | `/v1/sources` | 官网 3 个校级部门 + 19 个学院 |
 
 item 结构（`/v1/posts`）：
@@ -162,6 +166,11 @@ item 结构（`/v1/posts`）：
 - 服务当前未运行；上次发布地址 `http://j33634bb.natappfree.cc`。
 - 客户端（`E:\my_project\InfoHelper\AndroidAPP`）的契约文档已改为 `id` + `source`
   （`docs/contracts/content.md`、`ui-navigation.md`），Kotlin 代码待按文档改。
+- **账号头像**：官网 3 个已抓（`data/avatars/site_*.png|ico`），
+  `account.avatar_url` 已填；微信 8 个等风控恢复后跑
+  `python tools/fetch_avatars.py --wechat`。
+- **每号周期**：`account.sync_interval_minutes` 默认 360；
+  `run_forever` 每 60s 只做本地到期检查，只同步 due 的号。
 - **微信风控（2026-11-23）**：完整分析见 [`wechat-risk-analysis.md`](wechat-risk-analysis.md)。
   - 根因是**调度**：原来每 30s 全量扫所有号，风控后退避 5s→600s 继续打；
     wechrss 是"每源 6 小时 + 风控后持久停机"。
