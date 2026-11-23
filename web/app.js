@@ -80,8 +80,22 @@ async function refreshStatus() {
     $("#status-cred").textContent = cred.configured
       ? `已登录：${cred.name || cred.vid}（${cred.source}${cred.refreshable ? "，可续期" : ""}）`
       : "未登录：请到「抓取 / 登录」扫码";
+    loadTunnel();
   } catch (err) {
     showError(cards, err);
+  }
+}
+
+async function loadTunnel() {
+  const el = $("#tunnel-info");
+  el.style.whiteSpace = "pre-line";
+  try {
+    const data = await api("/api/tunnel");
+    el.textContent = `${
+      data.api_base ? `公网地址：${data.api_base}` : "尚无发布地址"
+    }${data.last_status ? `\n最近状态：${data.last_status}` : ""}`;
+  } catch (err) {
+    el.textContent = `错误：${err.message}`;
   }
 }
 
@@ -99,17 +113,25 @@ async function loadPosts() {
   const channel = $("#post-channel").value;
   const account = $("#post-account").value.trim();
   const search = $("#post-search").value.trim();
+  const summary = $("#post-summary").value;
+  const urlStatus = $("#post-url").value;
   if (channel) params.set("channel", channel);
   if (account) params.set("account", account);
   if (search) params.set("search", search);
+  if (summary) params.set("summary_status", summary);
+  if (urlStatus) params.set("url_status", urlStatus);
   params.set("limit", "100");
   rows.innerHTML = `<tr><td colspan="6" class="small">加载中…</td></tr>`;
   try {
     const data = await api(`/api/posts?${params}`);
     $("#post-count").textContent = `共 ${data.count} 条（最多显示 100）`;
     rows.innerHTML = data.items
-      .map(
-        (item) => `
+      .map((item) => {
+        const pending =
+          item.summary_status === "pending" || item.url_status === "pending"
+            ? "1"
+            : "0";
+        return `
       <tr>
         <td><a href="${esc(item.url || "#")}" target="_blank" rel="noreferrer">${esc(item.title || "(无标题)")}</a>
             <div class="small">${esc(item.article_key)}</div></td>
@@ -117,9 +139,9 @@ async function loadPosts() {
         <td class="small">${esc(item.published_at)}</td>
         <td class="small">${esc(item.summary || "")}</td>
         <td>${badge(item.summary_status)}<br>${badge(item.url_status)}</td>
-        <td><button class="ghost" data-enrich="${esc(item.article_key)}">补全</button></td>
-      </tr>`
-      )
+        <td><button class="ghost" data-enrich="${esc(item.article_key)}" data-pending="${pending}">补全</button></td>
+      </tr>`;
+      })
       .join("");
     rows.querySelectorAll("[data-enrich]").forEach((btn) => {
       btn.addEventListener("click", () => enrich(btn));
@@ -147,6 +169,29 @@ async function enrich(btn) {
       btn.disabled = false;
       btn.textContent = "补全";
     }, 2000);
+  }
+}
+
+async function batchEnrich() {
+  const keys = [];
+  document.querySelectorAll('#post-rows [data-pending="1"]').forEach((btn) => {
+    if (keys.length < 20) keys.push(btn.dataset.enrich);
+  });
+  if (!keys.length) return alert("当前列表没有 pending 的文章");
+  if (!confirm(`将补全 ${keys.length} 条（最多 20 条，微信每条约 2 秒）？`)) return;
+  const out = $("#post-count");
+  out.textContent = `补全中… 0/${keys.length}`;
+  try {
+    const data = await api("/api/posts/enrich-batch", {
+      method: "POST",
+      body: JSON.stringify({ keys }),
+    });
+    const changed = data.items.filter((i) => i.changed).length;
+    const failed = data.items.filter((i) => i.error).length;
+    out.textContent = `补全完成：${changed} 条有更新，${failed} 条失败`;
+    loadPosts();
+  } catch (err) {
+    out.textContent = `批量补全失败：${err.message}`;
   }
 }
 
@@ -201,16 +246,47 @@ async function triggerSync() {
   const book = $("#sync-book").value.trim();
   const out = $("#sync-result");
   out.style.display = "block";
-  out.textContent = "同步中…（每个号会按限速逐篇拉取，可能需要几十秒）";
+  out.textContent = "已提交，等待后台同步…";
   try {
-    const data = await api(`/api/sync${book ? `?book=${encodeURIComponent(book)}` : ""}`, {
-      method: "POST",
-    });
-    out.textContent = data.results
-      .map((r) => `${r.book_id}\n  status=${r.status} received=${r.received} new=${r.new}${r.message ? `\n  ${r.message}` : ""}`)
-      .join("\n\n");
+    await api(
+      `/api/sync${book ? `?book=${encodeURIComponent(book)}` : ""}`,
+      { method: "POST" }
+    );
+    pollSyncStatus();
   } catch (err) {
     out.textContent = `同步失败：${err.message}`;
+  }
+}
+
+async function pollSyncStatus() {
+  const out = $("#sync-result");
+  try {
+    const data = await api("/api/sync/status");
+    const t = data.task;
+    let text = `[${t.status}] ${t.done}/${t.total || "?"}`;
+    if (t.stopped) text += `\n⚠ 批次提前结束：${t.stopped}`;
+    if (t.error) text += `\n错误：${t.error}`;
+    if (t.results && t.results.length) {
+      text +=
+        "\n\n" +
+        t.results
+          .map(
+            (r) =>
+              `${r.book_id}\n  status=${r.status} received=${r.received} new=${r.new}${
+                r.message ? `\n  ${r.message}` : ""
+              }`
+          )
+          .join("\n\n");
+    }
+    out.textContent = text;
+    if (t.status === "running" || t.status === "starting") {
+      setTimeout(pollSyncStatus, 1500);
+    } else {
+      refreshStatus();
+      loadAccounts();
+    }
+  } catch (err) {
+    out.textContent = `查询进度失败：${err.message}`;
   }
 }
 

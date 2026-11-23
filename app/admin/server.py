@@ -14,6 +14,7 @@ from __future__ import annotations
 import base64
 import json
 import sqlite3
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -45,6 +46,11 @@ CHINA_TZ = timezone(timedelta(hours=8))
 # LoginManager 是进程内单例；凭证落 credentials.json，同步 worker 读文件
 _store: CredentialStore | None = None
 _login: LoginManager | None = None
+
+# 同步任务（单任务）：后台线程跑，前端轮询 /api/sync/status
+_task_lock = threading.Lock()
+_task: dict[str, Any] = {"status": "idle"}
+_sync_thread: threading.Thread | None = None
 
 
 def _credential_store(config: AppConfig) -> CredentialStore:
@@ -99,6 +105,134 @@ class BanIn(BaseModel):
 
 def _dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
     return dict(row) if row is not None else None
+
+
+def _enrich_row(
+    config: AppConfig, row: sqlite3.Row
+) -> tuple[str | None, str | None, str | None]:
+    """补全一条文章的 (summary, url, cover)；失败抛异常。"""
+
+    summary = url = cover = None
+    if row["channel"] == "wechat":
+        client = _wechat_client(config)
+        payload = client.get_review_single(row["dedupe_key"])
+        review = (
+            payload.get("review")
+            if isinstance(payload.get("review"), dict)
+            else payload
+        )
+        mp_info = (
+            review.get("mpInfo")
+            if isinstance(review.get("mpInfo"), dict)
+            else {}
+        )
+        summary = str(mp_info.get("content") or "") or None
+        url = article_url_from_mpinfo(mp_info, review) or None
+        cover = str(mp_info.get("pic_url") or mp_info.get("picUrl") or "") or None
+    else:
+        from app.hdusite import boda
+        from app.hdusite.ingest import _first_image
+
+        if not row["url"]:
+            raise ValueError("官网文章没有 URL，无法补全")
+        status, html = boda.fetch_text(row["url"])
+        if status != 200:
+            raise ValueError(f"抓取失败：HTTP {status}")
+        article = boda.extract_article(html, row["url"])
+        summary = boda.make_summary(article.text)
+        if summary is None and article.attachments:
+            summary = boda.attachment_names(article.attachments) or None
+        cover = _first_image(
+            html, row["url"], has_text=bool((article.text or "").strip())
+        )
+    return summary, url, cover
+
+
+def _apply_enrichment(
+    config: AppConfig,
+    article_key: str,
+    summary: str | None,
+    url: str | None,
+    cover: str | None,
+) -> bool:
+    conn = connect(config.paths.db_file)
+    try:
+        changed = apply_enrichment(
+            conn,
+            article_key,
+            summary=summary,
+            url=url,
+            cover_url=cover,
+            now=_now(),
+        )
+        conn.commit()
+        return changed
+    finally:
+        conn.close()
+
+
+class EnrichBatchIn(BaseModel):
+    keys: list[str] = []
+
+
+def _sync_worker(config: AppConfig, book: str | None) -> None:
+    """后台同步：逐号推进，遇到登录/风控提前结束。"""
+
+    from app.db import list_accounts
+    from app.sync import sync_account
+
+    with _task_lock:
+        _task.update(
+            status="running",
+            started_at=_now(),
+            finished_at=None,
+            total=0,
+            done=0,
+            results=[],
+            stopped=None,
+            error=None,
+        )
+    try:
+        if book:
+            book_ids = [book]
+        else:
+            conn = connect(config.paths.db_file)
+            try:
+                book_ids = [
+                    row["account_key"]
+                    for row in list_accounts(conn, "wechat")
+                    if row["active"]
+                ]
+            finally:
+                conn.close()
+        with _task_lock:
+            _task["total"] = len(book_ids)
+
+        for book_id in book_ids:
+            result = sync_account(config, book_id)
+            with _task_lock:
+                _task["done"] += 1
+                _task["results"].append(
+                    {
+                        "book_id": result.book_id,
+                        "status": result.status,
+                        "received": result.received,
+                        "new": result.new,
+                        "message": result.message,
+                    }
+                )
+                if result.status in {"auth_expired", "risk_control"}:
+                    _task["stopped"] = f"{result.status} @ {book_id}"
+                    break
+
+        with _task_lock:
+            _task["status"] = "done"
+            _task["finished_at"] = _now()
+    except Exception as exc:  # noqa: BLE001
+        with _task_lock:
+            _task["status"] = "error"
+            _task["error"] = str(exc)
+            _task["finished_at"] = _now()
 
 
 def create_admin_app(config: AppConfig) -> FastAPI:
@@ -230,6 +364,8 @@ def create_admin_app(config: AppConfig) -> FastAPI:
         channel: str | None = None,
         account: str | None = None,
         search: str | None = None,
+        summary_status: str | None = None,
+        url_status: str | None = None,
         limit: int = Query(50, ge=1, le=200),
     ) -> dict[str, Any]:
         where = ["1 = 1"]
@@ -243,6 +379,12 @@ def create_admin_app(config: AppConfig) -> FastAPI:
         if search:
             where.append("a.title LIKE ?")
             params.append(f"%{search}%")
+        if summary_status:
+            where.append("a.summary_status = ?")
+            params.append(summary_status)
+        if url_status:
+            where.append("a.url_status = ?")
+            params.append(url_status)
         params.append(limit)
 
         conn = connect(config.paths.db_file)
@@ -280,82 +422,83 @@ def create_admin_app(config: AppConfig) -> FastAPI:
         if row is None:
             raise HTTPException(404, "没有这篇文章")
 
-        summary = url = cover = None
-        if row["channel"] == "wechat":
-            try:
-                client = _wechat_client(config)
-                payload = client.get_review_single(row["dedupe_key"])
-            except FetcherError as exc:
-                raise HTTPException(502, str(exc)) from exc
-            review = (
-                payload.get("review")
-                if isinstance(payload.get("review"), dict)
-                else payload
-            )
-            mp_info = (
-                review.get("mpInfo")
-                if isinstance(review.get("mpInfo"), dict)
-                else {}
-            )
-            summary = str(mp_info.get("content") or "") or None
-            url = article_url_from_mpinfo(mp_info, review) or None
-            cover = str(mp_info.get("pic_url") or mp_info.get("picUrl") or "") or None
-        else:
-            from app.hdusite import boda
-            from app.hdusite.ingest import _first_image
-
-            if not row["url"]:
-                raise HTTPException(400, "官网文章没有 URL，无法补全")
-            try:
-                status, html = boda.fetch_text(row["url"])
-            except Exception as exc:  # noqa: BLE001
-                raise HTTPException(502, f"抓取失败：{exc}") from exc
-            if status != 200:
-                raise HTTPException(502, f"抓取失败：HTTP {status}")
-            article = boda.extract_article(html, row["url"])
-            summary = boda.make_summary(article.text)
-            if summary is None and article.attachments:
-                summary = boda.attachment_names(article.attachments) or None
-            cover = _first_image(
-                html, row["url"], has_text=bool((article.text or "").strip())
-            )
-
-        conn = connect(config.paths.db_file)
         try:
-            changed = apply_enrichment(
-                conn,
-                article_key,
-                summary=summary,
-                url=url,
-                cover_url=cover,
-                now=_now(),
-            )
-            conn.commit()
-        finally:
-            conn.close()
+            summary, url, cover = _enrich_row(config, row)
+        except FetcherError as exc:
+            raise HTTPException(502, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        changed = _apply_enrichment(config, article_key, summary, url, cover)
         return {"ok": True, "changed": changed}
 
     # ---------------------------------------------------------------- 抓取
 
     @app.post("/api/sync")
     def sync(book: str | None = None) -> dict[str, Any]:
-        try:
-            results = run_once(config, [book] if book else None)
-        except Exception as exc:  # noqa: BLE001
-            raise HTTPException(500, f"同步失败：{exc}") from exc
-        return {
-            "ok": True,
-            "results": [
-                {
-                    "book_id": r.book_id,
-                    "status": r.status,
-                    "received": r.received,
-                    "new": r.new,
-                    "message": r.message,
-                }
-                for r in results
-            ],
-        }
+        global _sync_thread
+        with _task_lock:
+            if _task.get("status") in {"running", "starting"}:
+                raise HTTPException(409, "已有同步任务在运行")
+            _task.update(status="starting")
+        _sync_thread = threading.Thread(
+            target=_sync_worker, args=(config, book), daemon=True
+        )
+        _sync_thread.start()
+        return {"ok": True, "task": dict(_task)}
+
+    @app.get("/api/sync/status")
+    def sync_status() -> dict[str, Any]:
+        with _task_lock:
+            return {"ok": True, "task": dict(_task)}
+
+    @app.post("/api/posts/enrich-batch")
+    def enrich_batch(body: EnrichBatchIn) -> dict[str, Any]:
+        if not body.keys:
+            raise HTTPException(400, "keys 不能为空")
+        if len(body.keys) > 20:
+            raise HTTPException(400, "一次最多 20 条（微信每条要 2 秒限速）")
+
+        items = []
+        for key in body.keys:
+            conn = connect(config.paths.db_file)
+            try:
+                row = get_article(conn, key)
+            finally:
+                conn.close()
+            if row is None:
+                items.append({"key": key, "error": "not found"})
+                continue
+            try:
+                summary, url, cover = _enrich_row(config, row)
+                changed = _apply_enrichment(
+                    config, key, summary, url, cover
+                )
+                items.append({"key": key, "changed": changed})
+            except Exception as exc:  # noqa: BLE001
+                items.append({"key": key, "error": str(exc)})
+        return {"ok": True, "items": items}
+
+    @app.get("/api/tunnel")
+    def tunnel() -> dict[str, Any]:
+        api_base = None
+        state_file = Path(config.paths.state_file)
+        if state_file.is_file():
+            try:
+                state = json.loads(state_file.read_text("utf-8"))
+                api_base = (state.get("last_published") or {}).get("api_base")
+            except (OSError, ValueError):
+                pass
+
+        last_status = ""
+        log_path = Path(config.paths.log_dir) / "supervisor.log"
+        if log_path.is_file():
+            raw = log_path.read_bytes()[-20_000:]
+            text = raw.decode("utf-8", errors="replace")
+            for line in reversed(text.splitlines()):
+                if "natapp" in line and "status=" in line:
+                    last_status = line.strip()
+                    break
+        return {"ok": True, "api_base": api_base, "last_status": last_status}
 
     # ---------------------------------------------------------------- 登录
 

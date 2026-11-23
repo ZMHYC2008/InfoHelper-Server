@@ -31,6 +31,10 @@
       <div id="status-issue" class="value" style="font-size:16px"></div>
       <div id="status-cred" class="small" style="margin-top:6px"></div>
     </div>
+    <div class="card" style="margin-top:12px">
+      <div class="label">隧道 / 公网地址</div>
+      <div id="tunnel-info" class="small"></div>
+    </div>
     <div class="toolbar">
       <button class="primary" onclick="refreshStatus()">刷新</button>
     </div>
@@ -46,7 +50,20 @@
       </select>
       <input id="post-account" placeholder="account_key（可选）" size="18">
       <input id="post-search" placeholder="搜索标题" size="18">
+      <select id="post-summary">
+        <option value="">摘要状态</option>
+        <option value="pending">pending</option>
+        <option value="ready">ready</option>
+        <option value="empty">empty</option>
+        <option value="failed">failed</option>
+      </select>
+      <select id="post-url">
+        <option value="">URL 状态</option>
+        <option value="pending">pending</option>
+        <option value="ready">ready</option>
+      </select>
       <button class="primary" onclick="loadPosts()">查询</button>
+      <button class="ghost" onclick="batchEnrich()">批量补全（pending）</button>
       <span class="small" id="post-count"></span>
     </div>
     <table>

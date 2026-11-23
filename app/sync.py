@@ -137,6 +137,117 @@ def _fetch_articles(
         return client.get_articles(book_id, count=limit, synckey=0)
 
 
+def _write_articles(config: AppConfig, book_id: str, articles: list) -> int:
+    """把一页/多页文章写进库，返回新增条数。只发 `new`。"""
+
+    conn = connect(config.paths.db_file)
+    new_count = 0
+    try:
+        if find_account(conn, "wechat", book_id) is None:
+            upsert_account(conn, "wechat", book_id, book_id, now_iso())
+        now = now_iso()
+        for article in articles:
+            url = article.url or None
+            fields = {
+                "url": url,
+                "url_status": "ready" if url else "pending",
+                "title": article.title,
+                "summary": article.summary or None,
+                "cover_url": article.cover_url or None,
+                "published_at": to_iso(article.publish_at) or now,
+            }
+            _, kind = upsert_article(
+                conn, "wechat", book_id, article.review_id, fields, now
+            )
+            if kind == "new":
+                new_count += 1
+        set_setting(conn, "account_issue", "")
+        conn.commit()
+    finally:
+        conn.close()
+    return new_count
+
+
+def _collect_pages(
+    config: AppConfig,
+    store: CredentialStore,
+    book_id: str,
+    *,
+    pages: int,
+    limit: int,
+) -> list:
+    """补历史：首包用 synckey，之后按 offset 翻页，按 review_id 去重。"""
+
+    client = _make_client(config, store)
+    articles = client.get_articles(book_id, count=limit, synckey=0)
+    seen = {article.review_id for article in articles}
+    for page in range(1, max(1, pages)):
+        more = client.get_articles(
+            book_id, count=limit, offset=page * limit
+        )
+        fresh = [a for a in more if a.review_id not in seen]
+        if not fresh:
+            break
+        seen.update(a.review_id for a in fresh)
+        articles.extend(fresh)
+    return articles
+
+
+def backfill_account(
+    config: AppConfig,
+    book_id: str,
+    *,
+    pages: int = 5,
+    limit: int = 20,
+    store: CredentialStore | None = None,
+) -> SyncStats:
+    """一次性补历史（**不进定时任务**）：按 offset 往前翻 pages 页。"""
+
+    init_db(config.paths.db_file)
+    store = store or CredentialStore(config.wechrss.credentials)
+    stats = SyncStats(book_id=book_id)
+    auth_client = WeReadAuthClient(timeout=config.wechrss.timeout_seconds)
+
+    try:
+        try:
+            articles = _collect_pages(
+                config, store, book_id, pages=pages, limit=limit
+            )
+        except AuthExpiredError:
+            logger.warning("%s：登录失效，尝试续期一次", book_id)
+            try:
+                record = store.get_record()
+                refreshed = auth_client.refresh(record)
+                store.save_record(refreshed)
+            except RiskControlError:
+                raise
+            except (WeReadAuthError, FetcherError) as exc:
+                raise AuthExpiredError(f"续期失败：{exc}") from exc
+            articles = _collect_pages(
+                config, store, book_id, pages=pages, limit=limit
+            )
+    except RiskControlError as exc:
+        stats.status = "risk_control"
+        stats.message = str(exc)
+    except AuthExpiredError as exc:
+        stats.status = "auth_expired"
+        stats.message = str(exc)
+    except FetcherError as exc:
+        stats.status = "error"
+        stats.message = str(exc)
+    else:
+        stats.received = len(articles)
+        stats.new = _write_articles(config, book_id, articles)
+        return stats
+
+    conn = connect(config.paths.db_file)
+    try:
+        set_setting(conn, "account_issue", stats.status)
+    finally:
+        conn.close()
+    return stats
+
+
 def sync_account(
     config: AppConfig,
     book_id: str,
@@ -144,13 +255,12 @@ def sync_account(
     limit: int = 20,
     store: CredentialStore | None = None,
 ) -> SyncStats:
-    """同步一个公众号，返回结果。"""
+    """同步一个公众号（增量：只拉最新一页），返回结果。"""
 
     init_db(config.paths.db_file)
     store = store or CredentialStore(config.wechrss.credentials)
     stats = SyncStats(book_id=book_id)
     auth_client = WeReadAuthClient(timeout=config.wechrss.timeout_seconds)
-    now = now_iso()
 
     try:
         articles = _fetch_articles(
@@ -167,34 +277,9 @@ def sync_account(
         stats.message = str(exc)
     else:
         stats.received = len(articles)
-        conn = connect(config.paths.db_file)
-        try:
-            # 同步时账号还不存在（例如手动触发）：先用 book_id 占位；
-            # 已存在时不要覆盖真实展示名。
-            if find_account(conn, "wechat", book_id) is None:
-                upsert_account(conn, "wechat", book_id, book_id, now)
-            for article in articles:
-                url = article.url or None
-                fields = {
-                    "url": url,
-                    "url_status": "ready" if url else "pending",
-                    "title": article.title,
-                    "summary": article.summary or None,
-                    "cover_url": article.cover_url or None,
-                    "published_at": to_iso(article.publish_at) or now,
-                }
-                _, kind = upsert_article(
-                    conn, "wechat", book_id, article.review_id, fields, now
-                )
-                if kind == "new":
-                    stats.new += 1
-            set_setting(conn, "account_issue", "")
-            conn.commit()
-        finally:
-            conn.close()
+        stats.new = _write_articles(config, book_id, articles)
         return stats
 
-    # 失败：记录账号状态，便于控制台提示
     conn = connect(config.paths.db_file)
     try:
         set_setting(conn, "account_issue", stats.status)
@@ -286,6 +371,13 @@ def main() -> None:
     parser.add_argument("--loop", action="store_true")
     parser.add_argument("--book", default=None, help="只同步一个 book_id")
     parser.add_argument("--login", action="store_true", help="扫码登录微信读书")
+    parser.add_argument(
+        "--backfill",
+        type=int,
+        default=0,
+        metavar="PAGES",
+        help="补历史：配合 --book，按 offset 往前翻 N 页（不进定时任务）",
+    )
     parser.add_argument("--limit", type=int, default=20)
     args = parser.parse_args()
 
@@ -297,6 +389,15 @@ def main() -> None:
 
     if args.login:
         raise SystemExit(run_login(config))
+
+    if args.backfill:
+        if not args.book:
+            raise SystemExit("--backfill 需要同时指定 --book（避免误对全部账号翻页）")
+        stats = backfill_account(
+            config, args.book, pages=args.backfill, limit=args.limit
+        )
+        print(stats.summary())
+        return
 
     if args.loop and not args.once:
         run_forever(config)
