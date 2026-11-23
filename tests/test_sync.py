@@ -41,6 +41,8 @@ def make_config(tmp_path: Path) -> SimpleNamespace:
             request_interval_seconds=2.0,
             timeout_seconds=20.0,
             ingest_interval_seconds=30,
+            sync_interval_seconds=1800,
+            risk_pause_seconds=21600,
         ),
     )
 

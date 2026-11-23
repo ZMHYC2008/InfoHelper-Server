@@ -32,6 +32,10 @@ credentials = "data/credentials.json"
 ingest_interval_seconds = 30
 # 单进程 WeRead 请求最小间隔（秒），不得小于 2
 request_interval_seconds = 2.0
+# 正常轮询周期（秒）：每轮对所有账号各拉一次；不要设成 30 秒
+sync_interval_seconds = 1800
+# 遇到风控后暂停多久（秒），期间所有入口都不发出站请求
+risk_pause_seconds = 21600
 # 单次 HTTP 超时（秒）
 timeout_seconds = 20.0
 

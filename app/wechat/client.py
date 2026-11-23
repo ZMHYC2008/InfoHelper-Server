@@ -245,7 +245,13 @@ class WeReadMobileClient:
                 f"HTTP {response.status_code}: 登录状态可能已失效"
             )
         if response.status_code == 429:
-            raise RiskControlError("HTTP 429: 请求过于频繁")
+            retry_after = None
+            raw = response.headers.get("Retry-After")
+            if raw and str(raw).strip().isdigit():
+                retry_after = int(str(raw).strip())
+            raise RiskControlError(
+                "HTTP 429: 请求过于频繁", retry_after=retry_after
+            )
 
         payload: dict[str, Any] | None = None
         try:

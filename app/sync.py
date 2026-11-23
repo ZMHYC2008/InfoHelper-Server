@@ -35,6 +35,7 @@ from app.config import AppConfig, load_config
 from app.db import (
     connect,
     find_account,
+    get_setting,
     init_db,
     list_accounts,
     now_iso,
@@ -66,6 +67,66 @@ def shared_limiter(config: AppConfig) -> PolicyLimiter:
         if _limiter is None:
             _limiter = PolicyLimiter(config.wechrss.request_interval_seconds)
         return _limiter
+
+
+# ---------------------------------------------------------------------------
+# 风控停机门闩：持久化在 app_meta，所有入口（后台/控制台/CLI）共享
+# ---------------------------------------------------------------------------
+
+
+def pause_until(config: AppConfig) -> int:
+    """风控暂停截止的 epoch 秒；0 表示没有暂停。"""
+
+    conn = connect(config.paths.db_file)
+    try:
+        raw = get_setting(conn, "risk_pause_until", "0")
+    finally:
+        conn.close()
+    try:
+        return int(raw or 0)
+    except ValueError:
+        return 0
+
+
+def set_pause(config: AppConfig, seconds: int) -> int:
+    """写入暂停截止时间；返回 epoch。"""
+
+    until = int(time.time()) + max(1, int(seconds))
+    conn = connect(config.paths.db_file)
+    try:
+        set_setting(conn, "risk_pause_until", str(until))
+    finally:
+        conn.close()
+    return until
+
+
+def clear_pause(config: AppConfig) -> None:
+    conn = connect(config.paths.db_file)
+    try:
+        set_setting(conn, "risk_pause_until", "0")
+        set_setting(conn, "account_issue", "")
+    finally:
+        conn.close()
+
+
+def resume(config: AppConfig) -> None:
+    """手动解除风控暂停（操作者确认已恢复时才调用）。"""
+
+    clear_pause(config)
+
+
+def _paused_stats(config: AppConfig, book_id: str) -> SyncStats | None:
+    until = pause_until(config)
+    if until <= int(time.time()):
+        return None
+    return SyncStats(
+        book_id=book_id,
+        status="paused",
+        message=(
+            "风控暂停到 "
+            + time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(until))
+        ),
+    )
 
 
 @dataclass
@@ -162,6 +223,7 @@ def _write_articles(config: AppConfig, book_id: str, articles: list) -> int:
             if kind == "new":
                 new_count += 1
         set_setting(conn, "account_issue", "")
+        set_setting(conn, "risk_pause_until", "0")
         conn.commit()
     finally:
         conn.close()
@@ -204,6 +266,9 @@ def backfill_account(
     """一次性补历史（**不进定时任务**）：按 offset 往前翻 pages 页。"""
 
     init_db(config.paths.db_file)
+    paused = _paused_stats(config, book_id)
+    if paused is not None:
+        return paused
     store = store or CredentialStore(config.wechrss.credentials)
     stats = SyncStats(book_id=book_id)
     auth_client = WeReadAuthClient(timeout=config.wechrss.timeout_seconds)
@@ -229,6 +294,10 @@ def backfill_account(
     except RiskControlError as exc:
         stats.status = "risk_control"
         stats.message = str(exc)
+        set_pause(
+            config,
+            max(config.wechrss.risk_pause_seconds, exc.retry_after or 0),
+        )
     except AuthExpiredError as exc:
         stats.status = "auth_expired"
         stats.message = str(exc)
@@ -258,6 +327,9 @@ def sync_account(
     """同步一个公众号（增量：只拉最新一页），返回结果。"""
 
     init_db(config.paths.db_file)
+    paused = _paused_stats(config, book_id)
+    if paused is not None:
+        return paused
     store = store or CredentialStore(config.wechrss.credentials)
     stats = SyncStats(book_id=book_id)
     auth_client = WeReadAuthClient(timeout=config.wechrss.timeout_seconds)
@@ -269,6 +341,10 @@ def sync_account(
     except RiskControlError as exc:
         stats.status = "risk_control"
         stats.message = str(exc)
+        set_pause(
+            config,
+            max(config.wechrss.risk_pause_seconds, exc.retry_after or 0),
+        )
     except AuthExpiredError as exc:
         stats.status = "auth_expired"
         stats.message = str(exc)
@@ -309,28 +385,30 @@ def run_once(config: AppConfig, book_ids: list[str] | None = None) -> list[SyncS
         stats = sync_account(config, book_id, store=store)
         results.append(stats)
         logger.info("同步完成：%s", stats.summary())
-        if stats.status in {"auth_expired", "risk_control"}:
+        if stats.status in {"auth_expired", "risk_control", "paused"}:
             break
     return results
 
 
 def run_forever(config: AppConfig) -> None:
-    interval = config.wechrss.ingest_interval_seconds
-    backoff = 5
+    """低频轮询：成功时每 sync_interval_seconds 一轮；风控时整段暂停。"""
+
+    interval = config.wechrss.sync_interval_seconds
     while True:
         try:
             results = run_once(config)
-            if any(r.status in {"auth_expired", "risk_control"} for r in results):
-                logger.warning("账号状态异常，暂停一轮；%d 秒后重试", backoff)
-                time.sleep(backoff)
-                backoff = min(backoff * 2, 600)
+            if any(
+                r.status in {"auth_expired", "risk_control", "paused"}
+                for r in results
+            ):
+                pause = config.wechrss.risk_pause_seconds
+                logger.warning("风控/登录异常，暂停 %d 秒", pause)
+                time.sleep(pause)
                 continue
-            backoff = 5
             time.sleep(interval)
         except Exception as exc:  # noqa: BLE001
-            logger.error("同步失败：%s；%d 秒后重试", exc, backoff)
-            time.sleep(backoff)
-            backoff = min(backoff * 2, 600)
+            logger.error("同步失败：%s；%d 秒后重试", exc, min(interval, 300))
+            time.sleep(min(interval, 300))
 
 
 def run_login(config: AppConfig) -> int:
@@ -372,6 +450,11 @@ def main() -> None:
     parser.add_argument("--book", default=None, help="只同步一个 book_id")
     parser.add_argument("--login", action="store_true", help="扫码登录微信读书")
     parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="手动解除风控暂停（确认上游已恢复再执行）",
+    )
+    parser.add_argument(
         "--backfill",
         type=int,
         default=0,
@@ -389,6 +472,11 @@ def main() -> None:
 
     if args.login:
         raise SystemExit(run_login(config))
+
+    if args.resume:
+        resume(config)
+        print("已解除风控暂停")
+        return
 
     if args.backfill:
         if not args.book:

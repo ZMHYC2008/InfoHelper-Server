@@ -58,6 +58,10 @@ class WechrssConfig:
     request_interval_seconds: float = 2.0
     # 单次 HTTP 超时（秒）
     timeout_seconds: float = 20.0
+    # 正常轮询周期（秒）。wechrss 是「每源 6 小时」，不是每 30 秒全量。
+    sync_interval_seconds: int = 1800
+    # 遇到风控后暂停多久（秒）；期间所有入口都不发出站请求。
+    risk_pause_seconds: int = 21600
 
 
 @dataclass(frozen=True)
@@ -311,6 +315,14 @@ def load_config(path: str | Path | None = None) -> AppConfig:
     timeout_seconds = float(wechrss_raw.get("timeout_seconds", 20.0))
     if timeout_seconds <= 0:
         raise ConfigError("[wechrss].timeout_seconds 必须大于 0")
+    sync_interval = int(wechrss_raw.get("sync_interval_seconds", 1800))
+    if sync_interval < 300:
+        raise ConfigError(
+            "[wechrss].sync_interval_seconds 不能小于 300 秒（避免高频打接口）"
+        )
+    risk_pause = int(wechrss_raw.get("risk_pause_seconds", 21600))
+    if risk_pause < 600:
+        raise ConfigError("[wechrss].risk_pause_seconds 不能小于 600 秒")
 
     # [hdusite] 是可选段：老配置没有它也能启动（默认关闭）
     hdusite_raw = raw.get("hdusite", {})
@@ -375,6 +387,8 @@ def load_config(path: str | Path | None = None) -> AppConfig:
             ingest_interval_seconds=ingest_interval,
             request_interval_seconds=request_interval,
             timeout_seconds=timeout_seconds,
+            sync_interval_seconds=sync_interval,
+            risk_pause_seconds=risk_pause,
         ),
         seal=SealConfig(
             passphrase=passphrase,

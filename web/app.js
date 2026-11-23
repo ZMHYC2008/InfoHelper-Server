@@ -80,6 +80,19 @@ async function refreshStatus() {
     $("#status-cred").textContent = cred.configured
       ? `已登录：${cred.name || cred.vid}（${cred.source}${cred.refreshable ? "，可续期" : ""}）`
       : "未登录：请到「抓取 / 登录」扫码";
+
+    const paused = data.paused_until && data.paused_until > Math.floor(Date.now() / 1000);
+    const pausedEl = $("#status-paused");
+    const resumeBtn = $("#resume-btn");
+    if (paused) {
+      pausedEl.textContent = `⛔ 风控暂停到 ${new Date(data.paused_until * 1000).toLocaleString()}`;
+      pausedEl.className = "small error";
+      resumeBtn.style.display = "inline-block";
+    } else {
+      pausedEl.textContent = "";
+      pausedEl.className = "small";
+      resumeBtn.style.display = "none";
+    }
     loadTunnel();
   } catch (err) {
     showError(cards, err);
@@ -96,6 +109,16 @@ async function loadTunnel() {
     }${data.last_status ? `\n最近状态：${data.last_status}` : ""}`;
   } catch (err) {
     el.textContent = `错误：${err.message}`;
+  }
+}
+
+async function resumePaused() {
+  if (!confirm("确认上游已恢复？解除后会立刻允许再次同步。")) return;
+  try {
+    await api("/api/resume", { method: "POST" });
+    refreshStatus();
+  } catch (err) {
+    alert(err.message);
   }
 }
 

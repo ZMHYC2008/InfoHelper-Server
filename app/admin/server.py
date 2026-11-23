@@ -35,7 +35,7 @@ from app.db import (
     now_iso,
     upsert_account,
 )
-from app.sync import run_once, shared_limiter
+from app.sync import pause_until, resume, run_once, shared_limiter
 from app.wechat.auth import CredentialStore, LoginManager, WeReadAuthClient
 from app.wechat.client import WeReadMobileClient, article_url_from_mpinfo
 from app.wechat.errors import FetcherError
@@ -296,6 +296,7 @@ def create_admin_app(config: AppConfig) -> FastAPI:
             "account_issue": account_issue,
             "credentials": store.status(),
             "limiter": shared_limiter(config).min_interval,
+            "paused_until": pause_until(config),
             "admin": {
                 "host": config.admin.host,
                 "port": config.admin.port,
@@ -421,6 +422,8 @@ def create_admin_app(config: AppConfig) -> FastAPI:
             conn.close()
         if row is None:
             raise HTTPException(404, "没有这篇文章")
+        if pause_until(config) > int(time.time()):
+            raise HTTPException(409, "风控暂停中，暂不补全")
 
         try:
             summary, url, cover = _enrich_row(config, row)
@@ -436,6 +439,10 @@ def create_admin_app(config: AppConfig) -> FastAPI:
     @app.post("/api/sync")
     def sync(book: str | None = None) -> dict[str, Any]:
         global _sync_thread
+        if pause_until(config) > int(time.time()):
+            raise HTTPException(
+                409, "风控暂停中：等上游恢复后点「解除暂停」再同步"
+            )
         with _task_lock:
             if _task.get("status") in {"running", "starting"}:
                 raise HTTPException(409, "已有同步任务在运行")
@@ -446,6 +453,11 @@ def create_admin_app(config: AppConfig) -> FastAPI:
         _sync_thread.start()
         return {"ok": True, "task": dict(_task)}
 
+    @app.post("/api/resume")
+    def resume_pause() -> dict[str, Any]:
+        resume(config)
+        return {"ok": True}
+
     @app.get("/api/sync/status")
     def sync_status() -> dict[str, Any]:
         with _task_lock:
@@ -455,6 +467,8 @@ def create_admin_app(config: AppConfig) -> FastAPI:
     def enrich_batch(body: EnrichBatchIn) -> dict[str, Any]:
         if not body.keys:
             raise HTTPException(400, "keys 不能为空")
+        if pause_until(config) > int(time.time()):
+            raise HTTPException(409, "风控暂停中，暂不补全")
         if len(body.keys) > 20:
             raise HTTPException(400, "一次最多 20 条（微信每条要 2 秒限速）")
 

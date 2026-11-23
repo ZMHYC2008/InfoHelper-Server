@@ -20,7 +20,14 @@ class AuthExpiredError(FetcherError):
 
 
 class RiskControlError(FetcherError):
-    """微信读书返回风控/限频；不要自动重试。"""
+    """微信读书返回风控/限频；不要自动重试。
+
+    `retry_after`：服务端 `Retry-After` 给出的秒数（没有则 None）。
+    """
+
+    def __init__(self, message: str, *, retry_after: int | None = None):
+        super().__init__(message)
+        self.retry_after = retry_after
 
 
 class ContentBlockedError(FetcherError):
