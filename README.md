@@ -44,7 +44,7 @@
   - 核心功能完成；Windows 自启、自动备份按你的要求不做
   - 安卓 KMP 见 `E:\my_project\InfoHelper\AndroidAPP`
 - 个人网站：natapp 根路径 `/` 直接展示 `config.toml [site].index` 指向的 HTML
-  （当前是 `E:\my_project\InfoHelper\personal-website\index.html`）
+  （当前是 `E:\my_project\InfoHelper\website\index.html`）
 
 浏览器端（wechrss 管理页面）和本地服务共用同一个 SQLite；添加/改名/改间隔/禁用会在下一次 ingest（≤30 秒）同步。浏览器端删除公众号后，本地把账号标记为失活（`/v1` 返回 404），历史文章保留；重新添加同一个 `book_id` 会自动恢复。
 
@@ -221,7 +221,7 @@ log_retention_days = 30
 ```toml
 [site]
 enabled = true
-index = "E:\\my_project\\InfoHelper\\personal-website\\index.html"
+index = "E:\\my_project\\InfoHelper\\website\\index.html"
 ```
 
 > 别和 `[hdusite]` 混：`[site]` 是个人静态网站（根路径返回 HTML），

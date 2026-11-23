@@ -107,7 +107,7 @@ log_retention_days = 30
 ## 4. 数据位置
 
 - 本地库：`data/info.db`（`account` / `article` / `feed` / `request_log` / `ip_ban`）
-- wechrss 库：`E:\InfoHelper\wechrss-main\data\wechat_mp.db`
+- wechrss 库：`E:\my_project\InfoHelper\external\wechrss\data\wechat_mp.db`
 - supervisor 日志：`logs/supervisor.log`
 - 入库日志：`logs/ingest.log`
 - 补全日志：`logs/enrich.log`

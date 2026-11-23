@@ -86,8 +86,17 @@ InfoHelper/                      ← 项目根（整体可拷贝）
 
 ## 7. 进度
 
-- [x] 阶段 0：git + 备份
-- [ ] 阶段 1：收拢外部依赖
+- [x] 阶段 0：git + 备份（`backup/data-20261123.zip`；首次提交 `71d6e9f`）
+- [x] 阶段 1：收拢外部依赖
+  - `website/`（原 `personal-website`，原目录暂留）
+  - `external/wechrss`（原 `wechrss-main`，含 `.venv`/`data`，同盘移动）
+  - `external/natapp/natapp.exe`
+  - `config.toml` / `config.example.toml` / README / PROJECT-STATE / admin-cli 路径同步
+  - 验证：222 测试通过；`app.server` 的 `/healthz`、`/`、`/v1/sources` 正常；
+    `external/wechrss` 的 `/api/health` 200
 - [ ] 阶段 2：控制台后端
 - [ ] 阶段 3：控制台前端
 - [ ] 阶段 4：集成验收
+
+> 注意：`website/` 和 `external/` 在 `local-server` 仓库之外，不在 git 版本控制内；
+> 它们的位置和验证记录以本文为准。`AndroidAPP` 保持独立仓库。

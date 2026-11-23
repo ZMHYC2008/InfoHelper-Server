@@ -168,13 +168,17 @@ ip_ban(ip, reason, created_at, until_epoch, created_by)
 ## 7. wechrss 集成（已打补丁，不要重装）
 
 - WechRss 4.2.0，Python 3.12，WSGI + SQLite，MIT。
-- 运行时：`E:\my_project\InfoHelper\wechrss-main\.venv\Scripts\python.exe web_app.py --host 127.0.0.1 --port 8080`。
+- **已收进项目**：`E:\my_project\InfoHelper\external\wechrss`（2026-11-23 迁移，
+  含 `.venv` 和 `data`，同盘移动后 venv 实测可用）。
+- 运行时：`E:\my_project\InfoHelper\external\wechrss\.venv\Scripts\python.exe web_app.py --host 127.0.0.1 --port 8080`。
 - 数据：`data/wechat_mp.db`；凭证 `data/credentials.json`。
 - 补丁：
-  - `wechrss-main/integration_api.py`（新增）；
+  - `external/wechrss/integration_api.py`（新增）；
   - `web_app.py` main() 加 wrapper hook；
   - 备份 `E:\my_project\InfoHelper\wechrss-backup-20261106-2310`；
   - 记录 `patches/wechrss-4.2.0/`。
+- 老文档（`wechrss-analysis.md` / `wechrss-adapter-notes.md` / `wechrss-integration-patch-plan.md`）
+  里的 `E:\InfoHelper\wechrss-main` 是**迁移前路径**，只作历史记录。
 - Integration API（仅回环 + `X-Integration-Token`）：
   `GET status` / `GET accounts` / `POST accounts` / `GET accounts/{book_id}` /
   `POST accounts/{book_id}/sync` / `PATCH accounts/{book_id}` /

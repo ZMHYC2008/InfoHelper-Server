@@ -8,7 +8,7 @@ port = 8000
 
 [natapp]
 # natapp.exe 的完整路径
-exe = "C:\\tools\\natapp.exe"
+exe = "E:\\my_project\\InfoHelper\\external\\natapp\\natapp.exe"
 # 隧道 authtoken，只在本地保存
 authtoken = "REPLACE_ME"
 # 启动时加 -log=stdout，由 supervisor 读取
@@ -27,10 +27,10 @@ access_token = "REPLACE_ME"
 
 [wechrss]
 # wechrss 根目录和它自己的 Python（桥接脚本要用它的 venv）
-root = "E:\\InfoHelper\\wechrss-main"
-python = "E:\\InfoHelper\\wechrss-main\\.venv\\Scripts\\python.exe"
-db = "E:\\InfoHelper\\wechrss-main\\data\\wechat_mp.db"
-credentials = "E:\\InfoHelper\\wechrss-main\\data\\credentials.json"
+root = "E:\\my_project\\InfoHelper\\external\\wechrss"
+python = "E:\\my_project\\InfoHelper\\external\\wechrss\\.venv\\Scripts\\python.exe"
+db = "E:\\my_project\\InfoHelper\\external\\wechrss\\data\\wechat_mp.db"
+credentials = "E:\\my_project\\InfoHelper\\external\\wechrss\\data\\credentials.json"
 
 # wechrss Web 服务监听地址（只在本机）
 host = "127.0.0.1"
@@ -89,7 +89,7 @@ log_retention_days = 30
 # 个人静态网站：启用后 natapp 根路径 / 直接返回这个 HTML
 # 不启用时根路径返回一个最小 JSON
 enabled = false
-index = "C:\\Users\\you\\Desktop\\个人网站\\index.html"
+index = "E:\\my_project\\InfoHelper\\website\\index.html"
 
 [paths]
 data_dir = "data"
