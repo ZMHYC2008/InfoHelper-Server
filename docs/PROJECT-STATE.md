@@ -162,6 +162,14 @@ item 结构（`/v1/posts`）：
 - 服务当前未运行；上次发布地址 `http://j33634bb.natappfree.cc`。
 - 客户端（`E:\my_project\InfoHelper\AndroidAPP`）的契约文档已改为 `id` + `source`
   （`docs/contracts/content.md`、`ui-navigation.md`），Kotlin 代码待按文档改。
+- **微信风控（2026-11-23）**：完整分析见 [`wechat-risk-analysis.md`](wechat-risk-analysis.md)。
+  - 根因是**调度**：原来每 30s 全量扫所有号，风控后退避 5s→600s 继续打；
+    wechrss 是"每源 6 小时 + 风控后持久停机"。
+  - 已加持久停机门闩 `app_meta.risk_pause_until`（当前暂停到 2026-11-24 03:11），
+    后台/控制台/CLI 全部共享；期间不发任何出站请求。
+  - 轮询改为 `[wechrss].sync_interval_seconds = 1800`；风控暂停
+    `risk_pause_seconds = 21600`；429 会读 `Retry-After`。
+  - 确认上游恢复后，用 `python -m app.sync --resume` 或控制台「解除暂停」。
 
 ## 7. 微信内化：为什么、怎么做的
 
@@ -220,6 +228,7 @@ wechrss 4.2.0 是完整 Flask 应用（Web UI + Scheduler + RSS/webhook/OPML/过
 .\.venv\Scripts\python -m app.server             # 只启动 HTTP
 .\.venv\Scripts\python -m app.admin.server       # 只启动控制台（8001）
 .\.venv\Scripts\python -m app.sync --login       # 扫码登录（二维码 → data/login-qr.png）
+.\.venv\Scripts\python -m app.sync --resume      # 确认上游恢复后解除风控暂停
 .\.venv\Scripts\python -m app.sync --once        # 同步所有微信账号
 .\.venv\Scripts\python -m app.sync --once --book MP_WXS_3073501248
 .\.venv\Scripts\python -m app.sync --backfill 5 --book MP_WXS_3073501248

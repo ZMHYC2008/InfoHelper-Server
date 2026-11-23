@@ -467,7 +467,9 @@ class LoginManager:
                     poll = self.auth_client.poll_qr_once(
                         qr.uuid, last=last, timeout=20
                     )
-                except requests.Timeout:
+                except (requests.Timeout, FetcherError):
+                    # 轮询阶段的网络抖动（包括被包装成 FetcherError 的超时）
+                    # 不应终止扫码流程，继续等到二维码期限。
                     continue
                 last = poll.errcode
                 if poll.status == "waiting":
