@@ -331,6 +331,44 @@ def test_bad_query_parameters(
 # ---------------------------------------------------------------------------
 
 
+def test_latest_rows_and_cursor_share_snapshot(tmp_path: Path, monkeypatch) -> None:
+    from app import api
+    from app.db import upsert_article
+
+    client, config = make_client(tmp_path)
+    account = seed(tmp_path, config)
+    original = api.max_feed_seq
+
+    def read_and_insert(conn, channel, key):
+        cursor = original(conn, channel, key)
+        writer = connect(config.paths.db_file)
+        try:
+            with writer:
+                upsert_article(writer, channel, key, "interleaved", {}, now_iso())
+        finally:
+            writer.close()
+        return cursor
+
+    monkeypatch.setattr(api, "max_feed_seq", read_and_insert)
+    response = client.get(
+        "/v1/articles/latest", params={"account": account},
+        headers={"X-API-Key": API_KEY},
+    )
+    assert response.status_code == 200
+    page = response.json()
+    assert page["items"][-1]["seq"] == page["cursor"]
+
+    monkeypatch.setattr(api, "max_feed_seq", original)
+    delta = client.get(
+        "/v1/articles", params={"account": account, "cursor": page["cursor"]},
+        headers={"X-API-Key": API_KEY},
+    )
+    assert delta.status_code == 200
+    assert [item["article_key"] for item in delta.json()["items"]] == [
+        f"wechat:{account}:interleaved",
+    ]
+
+
 def test_latest_returns_newest_n_in_ascending_order(tmp_path: Path) -> None:
     client, config = make_client(tmp_path)
     seed(tmp_path, config)

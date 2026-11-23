@@ -365,6 +365,8 @@ def build_router(config: AppConfig) -> APIRouter:
 
         conn = connect(config.paths.db_file)
         try:
+            # 用同一个 WAL 读快照，避免同步恰好在游标与文章两次读取间提交。
+            conn.execute("BEGIN")
             account_row = _resolve_account(conn, channel, account)
             key = str(account_row["account_key"])
             latest_seq = max_feed_seq(conn, channel, key)
