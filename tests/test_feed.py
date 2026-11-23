@@ -20,9 +20,10 @@ from app.feed import (
 # ---------------------------------------------------------------- 游标
 
 def test_parse_cursor_valid():
-    assert parse_cursor("2026-11-19T00:00:00+08:00|42") == (
+    """游标第二段是 article_key（字符串），不再是自增 id。"""
+    assert parse_cursor("2026-11-19T00:00:00+08:00|wechat:MP_WXS_1:r1") == (
         "2026-11-19T00:00:00+08:00",
-        42,
+        "wechat:MP_WXS_1:r1",
     )
 
 
@@ -34,38 +35,39 @@ def test_parse_cursor_none():
 def test_parse_cursor_malformed_returns_none():
     """游标是客户端存的，格式坏了当从头开始，不要报错。"""
     assert parse_cursor("garbage") is None
-    assert parse_cursor("|42") is None
-    assert parse_cursor("2026-11-19|notanint") is None
+    # 时间或 article_key 有一段为空都不合法
+    assert parse_cursor("|site:jwc:a100") is None
+    assert parse_cursor("2026-11-19|") is None
 
 
 def test_make_cursor_roundtrip():
     ts = "2026-11-19T00:00:00+08:00"
-    assert parse_cursor(make_cursor(ts, 7)) == (ts, 7)
+    key = "site:jwc:a303037"  # article_key 里带冒号，不能破坏游标
+    assert make_cursor(ts, key) == f"{ts}|{key}"
+    assert parse_cursor(make_cursor(ts, key)) == (ts, key)
 
 
 # ---------------------------------------------------------------- 测试夹具
 
 @pytest.fixture()
 def seeded(tmp_path: Path):
-    """建一个有两渠道数据的库。"""
+    """建一个有两渠道数据的库。
+
+    `account_key` 用业务键：微信是 `MP_WXS_<bid>`，官网是部门 key（`jwc` / `computer`）。
+    """
     db_file = tmp_path / "t.db"
     dbmod.init_db(db_file)
     conn = dbmod.connect(db_file)
     now = dbmod.now_iso()
 
-    wechat_id, _ = dbmod.upsert_account(
-        conn, "wechat", "MP_WXS_1", "杭电学生", now
-    )
-    jwc_id, _ = dbmod.upsert_account(
-        conn, "site", "jwc-13022", "教务处·通知公告", now
-    )
-    cs_id, _ = dbmod.upsert_account(
-        conn, "site", "computer-12269", "计算机学院·通知公告", now
-    )
+    dbmod.upsert_account(conn, "wechat", "MP_WXS_1", "杭电学生", now)
+    dbmod.upsert_account(conn, "site", "jwc", "教务处·通知公告", now)
+    dbmod.upsert_account(conn, "site", "computer", "计算机学院·通知公告", now)
 
     dbmod.upsert_article(
         conn,
-        wechat_id,
+        "wechat",
+        "MP_WXS_1",
         "review-1",
         {
             "url": "https://mp.weixin.qq.com/s/aaa",
@@ -77,8 +79,9 @@ def seeded(tmp_path: Path):
     )
     dbmod.upsert_article(
         conn,
-        jwc_id,
-        "c13022a303037",
+        "site",
+        "jwc",
+        "a303037",
         {
             "url": "https://jwc.hdu.edu.cn/2026/1119/c13022a303037/page.htm",
             "title": "教务通知",
@@ -90,8 +93,9 @@ def seeded(tmp_path: Path):
     )
     dbmod.upsert_article(
         conn,
-        cs_id,
-        "c12269a302544",
+        "site",
+        "computer",
+        "a302544",
         {
             "url": "https://computer.hdu.edu.cn/2026/1102/c12269a302544/page.htm",
             "title": "学院通知",
@@ -125,7 +129,7 @@ def client(seeded):
     app = FastAPI()
     from app.api import install_error_handlers
     install_error_handlers(app)
-    app.include_router(build_router(FakeConfig(), None))  # type: ignore[arg-type]
+    app.include_router(build_router(FakeConfig()))  # type: ignore[arg-type]
     return TestClient(app)
 
 
@@ -185,7 +189,7 @@ def test_feed_endpoint_bad_cursor_starts_over(client):
 
 def test_feed_endpoint_account_filter(client):
     r = client.get(
-        "/v1/feed?account=computer-12269", headers={"X-API-Key": "test-key"}
+        "/v1/feed?account=computer", headers={"X-API-Key": "test-key"}
     )
     body = r.json()
     assert body["count"] == 1
@@ -251,7 +255,7 @@ def test_feed_query_filters_one_account(seeded):
         rows = select_feed(
             conn,
             channel="site",
-            account_keys=["computer-12269"],
+            account_keys=["computer"],
             cursor=None,
             limit=10,
         )
@@ -287,8 +291,9 @@ def test_feed_cursor_pagination(seeded):
         )
         assert len(page1) == 2
         last = page1[-1]
+        # 游标 = (published_at, article_key)；article_key 是字符串
         cursor = parse_cursor(
-            make_cursor(last["sort_key"], int(last["article_id"]))
+            make_cursor(last["sort_key"], last["article_key"])
         )
 
         page2 = select_feed(
@@ -299,7 +304,7 @@ def test_feed_cursor_pagination(seeded):
 
     assert len(page2) == 1
     assert page2[0]["title"] == "学院通知"
-    assert page2[0]["article_id"] not in {r["article_id"] for r in page1}
+    assert page2[0]["article_key"] not in {r["article_key"] for r in page1}
 
 
 def test_feed_count(seeded):
@@ -334,42 +339,44 @@ def test_list_site_sources(seeded):
 
 # ---------------------------------------------------------------- 跨栏目去重
 
-def test_article_body_key_uses_boda_article_id():
-    """同一篇文章发在两个栏目，文章 id 相同。"""
+def test_article_body_key_uses_boda_article_id_in_url():
+    """同一篇文章发在不同的栏目 URL 里，博达文章 id 相同。"""
     a = make_body_key(
-        "https://jwc.hdu.edu.cn/2026/1116/c13022a302913/page.htm", 1
+        "https://jwc.hdu.edu.cn/2026/1116/c13022a302913/page.htm",
+        "site:jwc:a302913",
     )
     b = make_body_key(
-        "https://jwc.hdu.edu.cn/2026/1116/c13475a302913/page.htm", 2
+        "https://jwc.hdu.edu.cn/2026/1116/c13475a302913/page.htm",
+        "site:jwc:a302913",
     )
     assert a == b == "a302913"
 
 
-def test_article_body_key_falls_back_to_row_id():
-    assert make_body_key("https://x.edu.cn/other.htm", 42) == "#42"
+def test_article_body_key_falls_back_to_article_key():
+    """URL 里没有博达文章 id 时，退回 article_key（字符串，不再转 int）。"""
+    assert (
+        make_body_key("https://x.edu.cn/other.htm", "wechat:MP_WXS_1:review-1")
+        == "#wechat:MP_WXS_1:review-1"
+    )
 
 
 def test_article_body_key_does_not_use_title():
     """不同文章可能同标题，不能按标题去重。"""
-    a = make_body_key("https://x/2026/1119/c1a100/page.htm", 1)
-    b = make_body_key("https://x/2026/1119/c1a101/page.htm", 2)
+    a = make_body_key("https://x/2026/1119/c1a100/page.htm", "site:jwc:a100")
+    b = make_body_key("https://x/2026/1119/c1a101/page.htm", "site:jwc:a101")
     assert a != b
 
 
 @pytest.fixture()
 def dup_db(tmp_path: Path):
-    """一篇文章被发到两个栏目。"""
+    """一篇文章被两个部门转发（URL 不同但 `a<id>` 相同）。"""
     db_file = tmp_path / "dup.db"
     dbmod.init_db(db_file)
     conn = dbmod.connect(db_file)
     now = dbmod.now_iso()
 
-    a1, _ = dbmod.upsert_account(
-        conn, "site", "jwc-13022", "教务处·通知公告", now
-    )
-    a2, _ = dbmod.upsert_account(
-        conn, "site", "jwc-ksgl", "教务处·考试管理", now
-    )
+    dbmod.upsert_account(conn, "site", "jwc", "教务处", now)
+    dbmod.upsert_account(conn, "site", "hq", "后勤服务中心", now)
 
     fields = {
         "url": "https://jwc.hdu.edu.cn/2026/1116/c13022a302913/page.htm",
@@ -377,13 +384,13 @@ def dup_db(tmp_path: Path):
         "summary": "考试安排",
         "published_at": "2026-11-16T00:00:00+08:00",
     }
-    dbmod.upsert_article(conn, a1, "c13022a302913", dict(fields), now)
+    dbmod.upsert_article(conn, "site", "jwc", "a302913", dict(fields), now)
 
     fields2 = dict(fields)
     fields2["url"] = (
-        "https://jwc.hdu.edu.cn/2026/1116/c13475a302913/page.htm"
+        "https://hq.hdu.edu.cn/2026/1116/c12998a302913/page.htm"
     )
-    dbmod.upsert_article(conn, a2, "c13475a302913", fields2, now)
+    dbmod.upsert_article(conn, "site", "hq", "a302913", fields2, now)
 
     # 另一篇标题相同但其实是不同文章（后勤发过两次"处理废旧物资"）
     fields3 = {
@@ -391,7 +398,7 @@ def dup_db(tmp_path: Path):
         "title": "关于参加四六级口语考试的通知",  # 故意同标题
         "published_at": "2026-10-27T00:00:00+08:00",
     }
-    dbmod.upsert_article(conn, a1, "c12998a302314", fields3, now)
+    dbmod.upsert_article(conn, "site", "hq", "a302314", fields3, now)
 
     conn.commit()
     conn.close()
@@ -411,9 +418,7 @@ def test_feed_dedupes_cross_column_duplicate(dup_db):
 
     # 3 篇入库，其中 2 篇是同一文章 → 只出 2 条
     assert len(rows) == 2
-    keys = [
-        make_body_key(r["url"], int(r["article_id"])) for r in rows
-    ]
+    keys = [make_body_key(r["url"], r["article_key"]) for r in rows]
     assert len(keys) == len(set(keys))
 
 
@@ -429,7 +434,7 @@ def test_feed_keeps_same_title_different_article(dup_db):
     finally:
         conn.close()
 
-    keys = {make_body_key(r["url"], int(r["article_id"])) for r in rows}
+    keys = {make_body_key(r["url"], r["article_key"]) for r in rows}
     assert "a302913" in keys
     assert "a302314" in keys
 

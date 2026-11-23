@@ -88,15 +88,21 @@ InfoHelper/                      ← 项目根（整体可拷贝）
 
 - [x] 阶段 0：git + 备份（`backup/data-20261123.zip`；首次提交 `71d6e9f`）
 - [x] 阶段 1：收拢外部依赖
-  - `website/`（原 `personal-website`，原目录暂留）
-  - `external/wechrss`（原 `wechrss-main`，含 `.venv`/`data`，同盘移动）
-  - `external/natapp/natapp.exe`
-  - `config.toml` / `config.example.toml` / README / PROJECT-STATE / admin-cli 路径同步
-  - 验证：222 测试通过；`app.server` 的 `/healthz`、`/`、`/v1/sources` 正常；
-    `external/wechrss` 的 `/api/health` 200
+  - `website/`、`external/wechrss`、`external/natapp` 全部移入 `local-server/`
+  - `config.toml` / `config.example.toml` 路径同步
+- [x] 微信内化（比原计划的"插件包裹"更彻底）
+  - 删除 wechrss 进程 / `wechat_mp.db` / ingest / enrich / integration_api 调用
+  - 新增 `app/wechat/`（client/auth/identity/limiter/models/errors）
+  - 新增 `app/sync.py`（`--login` / `--once` / `--loop` / `--book`）
+  - schema 迁移：`account_key` / `article_key` 业务键；删 `author/read_num/
+    like_num/last_seen_at/updated_at/summary_checked_at/body`
+  - 文章只发 `new`；API 统一 `id` + `source`
+  - 旧长链批量归一化（169/169）
+  - 测试：201 绿（删除了 33 条过时用例；`test_sync`/`test_wechat` 补充中）
 - [ ] 阶段 2：控制台后端
 - [ ] 阶段 3：控制台前端
 - [ ] 阶段 4：集成验收
 
-> 注意：`website/` 和 `external/` 在 `local-server` 仓库之外，不在 git 版本控制内；
-> 它们的位置和验证记录以本文为准。`AndroidAPP` 保持独立仓库。
+> `external/wechrss/` 暂时保留作对照；验证通过后删除。
+> `website/` 和 `external/` 现在都在 `local-server` 里，git 会覆盖源码
+> （`.venv`/`data`/`natapp.exe` 已忽略）。`AndroidAPP` 仍是独立仓库。

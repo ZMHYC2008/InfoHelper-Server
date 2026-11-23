@@ -1,11 +1,24 @@
 """本地文章库：SQLite schema 和基础写入。
 
-设计要点：
-- `account`：一个公众号一行，`account_key` 用 wechrss 的 `MP_WXS_<bid>`。
-- `article`：一篇文章一行；`dedupe_key` 用 wechrss 的 `review_id`（稳定、不透明）。
-- `feed`：事件流；`new` / `updated`，游标就是 `seq`。
-- `updated` 只对“有意义的元数据变化”产生：URL、标题、摘要、封面、作者、发布时间。
-  阅读数/点赞数每次同步都可能变，只更新字段，不发事件，避免噪声。
+## 身份（2026-11-23 定稿）
+
+- `account`：`(channel, account_key)` 是唯一身份。`account_key` 是业务键
+  （微信 `MP_WXS_<bid>`、官网部门 `jwc`），跨库、重建都稳定。
+- `article`：`article_key = "<channel>:<account_key>:<dedupe_key>"` 是唯一身份，
+  `(channel, account_key, dedupe_key)` 同时有唯一约束。不再有自增 id 对外。
+- `feed`：`seq` 是客户端游标，保持自增；只发 `new` 事件。
+
+## 为什么砍掉字段
+
+按用户 2026-11-23 的决定：文章抓到就不再更新，所以
+`author` / `read_num` / `like_num` / `last_seen_at` / `updated_at` /
+`summary_checked_at` / `body` 全部去掉。`summary_status` / `url_status`
+只用于「手动补全」筛缺，不跑自动 update。
+
+## 迁移
+
+`init_db` 会检测旧结构（`article.account_id` 存在）并自动重建三张表，
+`feed.seq` 原值保留，客户端游标不失效。
 """
 
 from __future__ import annotations
@@ -22,50 +35,51 @@ PRAGMA journal_mode=WAL;
 PRAGMA foreign_keys=ON;
 
 CREATE TABLE IF NOT EXISTS account (
-    id            INTEGER PRIMARY KEY AUTOINCREMENT,
     channel       TEXT NOT NULL,
     account_key   TEXT NOT NULL,
     display_name  TEXT NOT NULL,
-    -- 1=wechrss 里仍存在（包括被禁用）；0=已从 wechrss 删除
+    -- 1=wechrss 里仍存在（包括被禁用）；0=已删除
     active        INTEGER NOT NULL DEFAULT 1,
     created_at    TEXT NOT NULL,
-    UNIQUE (channel, account_key)
+    PRIMARY KEY (channel, account_key)
 );
 
 CREATE TABLE IF NOT EXISTS article (
-    id             INTEGER PRIMARY KEY AUTOINCREMENT,
-    account_id     INTEGER NOT NULL REFERENCES account(id),
+    article_key    TEXT PRIMARY KEY,
+    channel        TEXT NOT NULL,
+    account_key    TEXT NOT NULL,
     dedupe_key     TEXT NOT NULL,
     url            TEXT,
     url_status     TEXT NOT NULL DEFAULT 'pending',
     title          TEXT,
     summary        TEXT,
     summary_status TEXT NOT NULL DEFAULT 'pending',
-    summary_checked_at TEXT,
     cover_url      TEXT,
-    author         TEXT,
-    published_at   TEXT,
-    read_num       INTEGER,
-    like_num       INTEGER,
+    published_at   TEXT NOT NULL,
     first_seen_at  TEXT NOT NULL,
-    updated_at     TEXT NOT NULL,
-    last_seen_at   TEXT NOT NULL,
-    UNIQUE (account_id, dedupe_key)
+    UNIQUE (channel, account_key, dedupe_key)
 );
 
 CREATE TABLE IF NOT EXISTS feed (
-    seq         INTEGER PRIMARY KEY AUTOINCREMENT,
-    account_id  INTEGER NOT NULL REFERENCES account(id),
-    article_id  INTEGER NOT NULL REFERENCES article(id),
-    kind        TEXT NOT NULL,
-    created_at  TEXT NOT NULL
+    seq          INTEGER PRIMARY KEY AUTOINCREMENT,
+    article_key  TEXT NOT NULL,
+    kind         TEXT NOT NULL,
+    created_at   TEXT NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS idx_feed_account_seq ON feed(account_id, seq);
-CREATE INDEX IF NOT EXISTS idx_article_account ON article(account_id, dedupe_key);
+CREATE INDEX IF NOT EXISTS idx_feed_article_seq ON feed(article_key, seq);
+CREATE INDEX IF NOT EXISTS idx_article_channel_ts
+    ON article(channel, published_at DESC);
+CREATE INDEX IF NOT EXISTS idx_article_account_ts
+    ON article(channel, account_key, published_at DESC);
+
+-- 小型运行时状态（account_issue 等），和数据库一起事务
+CREATE TABLE IF NOT EXISTS app_meta (
+    key    TEXT PRIMARY KEY,
+    value  TEXT NOT NULL
+);
 
 -- 阶段 4：请求日志与 IP 封禁
--- request_log 只记访问元数据，不记 API key、不记请求体
 CREATE TABLE IF NOT EXISTS request_log (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     ip          TEXT NOT NULL,
@@ -79,7 +93,6 @@ CREATE TABLE IF NOT EXISTS request_log (
 CREATE INDEX IF NOT EXISTS idx_request_log_created ON request_log(created_at);
 CREATE INDEX IF NOT EXISTS idx_request_log_ip_created ON request_log(ip, created_at);
 
--- ip_ban 用 epoch 秒比较过期时间，避免时区/字符串格式问题
 CREATE TABLE IF NOT EXISTS ip_ban (
     ip          TEXT PRIMARY KEY,
     reason      TEXT NOT NULL,
@@ -89,15 +102,6 @@ CREATE TABLE IF NOT EXISTS ip_ban (
 );
 CREATE INDEX IF NOT EXISTS idx_ip_ban_until ON ip_ban(until_epoch);
 """
-
-MEANINGFUL_FIELDS = (
-    "url",
-    "url_status",
-    "title",
-    "summary",
-    "cover_url",
-    "published_at",
-)
 
 
 class DbError(Exception):
@@ -123,43 +127,114 @@ def connect(path: Path) -> sqlite3.Connection:
     return conn
 
 
+def article_key(channel: str, account_key: str, dedupe_key: str) -> str:
+    """稳定的文章身份。
+
+    例：`wechat:MP_WXS_3073501248_xxx` / `site:jwc:a287347`。
+    三段都由业务键组成，重建库、换机器都不变。
+    """
+    return f"{channel}:{account_key}:{dedupe_key}"
+
+
 def init_db(path: Path) -> None:
     with connect(path) as conn:
+        _migrate_legacy(conn)
         conn.executescript(SCHEMA)
-        # 兼容已经创建过的 data/info.db
-        _ensure_column(
-            conn, "article", "summary_status", "TEXT NOT NULL DEFAULT 'pending'"
-        )
-        _ensure_column(conn, "article", "summary_checked_at", "TEXT")
-        _ensure_column(
-            conn, "account", "active", "INTEGER NOT NULL DEFAULT 1"
-        )
-
-        # 旧库兼容：已经有摘要但状态还是 pending 的，标记为 ready
-        conn.execute(
-            "UPDATE article SET summary_status = 'ready' "
-            "WHERE summary IS NOT NULL AND summary != '' "
-            "AND summary_status = 'pending'"
-        )
-        # 修复：状态是 ready 但摘要为空（曾被 wechrss 空值覆盖），重新排队
-        conn.execute(
-            "UPDATE article SET summary_status = 'pending' "
-            "WHERE (summary IS NULL OR summary = '') "
-            "AND summary_status = 'ready'"
-        )
 
 
-def _ensure_column(
-    conn: sqlite3.Connection,
-    table: str,
-    column: str,
-    definition: str,
-) -> None:
-    columns = {
-        row["name"] for row in conn.execute(f"PRAGMA table_info({table})")
+def _migrate_legacy(conn: sqlite3.Connection) -> None:
+    """把旧库（account.id / article.account_id / feed.article_id）迁到新结构。
+
+    只做一次：检测 `article` 是否有 `account_id` 列。SQLite 不支持 DROP COLUMN
+    的宽版本，重建成新表最稳；数据量很小（几百行）。
+    """
+
+    tables = {
+        row["name"]
+        for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'"
+        )
     }
-    if column not in columns:
-        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+    if "article" not in tables:
+        return
+    cols = {
+        row["name"] for row in conn.execute("PRAGMA table_info(article)")
+    }
+    if "account_id" not in cols:
+        return
+
+    conn.executescript(
+        """
+        BEGIN;
+        ALTER TABLE account RENAME TO account_legacy;
+        CREATE TABLE account (
+            channel       TEXT NOT NULL,
+            account_key   TEXT NOT NULL,
+            display_name  TEXT NOT NULL,
+            active        INTEGER NOT NULL DEFAULT 1,
+            created_at    TEXT NOT NULL,
+            PRIMARY KEY (channel, account_key)
+        );
+        INSERT INTO account (channel, account_key, display_name, active, created_at)
+            SELECT channel, account_key, display_name, active, created_at
+            FROM account_legacy;
+
+        ALTER TABLE article RENAME TO article_legacy;
+        CREATE TABLE article (
+            article_key    TEXT PRIMARY KEY,
+            channel        TEXT NOT NULL,
+            account_key    TEXT NOT NULL,
+            dedupe_key     TEXT NOT NULL,
+            url            TEXT,
+            url_status     TEXT NOT NULL DEFAULT 'pending',
+            title          TEXT,
+            summary        TEXT,
+            summary_status TEXT NOT NULL DEFAULT 'pending',
+            cover_url      TEXT,
+            published_at   TEXT NOT NULL,
+            first_seen_at  TEXT NOT NULL,
+            UNIQUE (channel, account_key, dedupe_key)
+        );
+        INSERT INTO article (
+            article_key, channel, account_key, dedupe_key, url, url_status,
+            title, summary, summary_status, cover_url, published_at, first_seen_at
+        )
+        SELECT
+            ac.channel || ':' || ac.account_key || ':' || a.dedupe_key,
+            ac.channel, ac.account_key, a.dedupe_key,
+            a.url, a.url_status, a.title, a.summary, a.summary_status,
+            a.cover_url,
+            COALESCE(a.published_at, a.first_seen_at), a.first_seen_at
+        FROM article_legacy a
+        JOIN account_legacy ac ON ac.id = a.account_id;
+
+        ALTER TABLE feed RENAME TO feed_legacy;
+        CREATE TABLE feed (
+            seq          INTEGER PRIMARY KEY AUTOINCREMENT,
+            article_key  TEXT NOT NULL,
+            kind         TEXT NOT NULL,
+            created_at   TEXT NOT NULL
+        );
+        INSERT INTO feed (seq, article_key, kind, created_at)
+        SELECT
+            f.seq,
+            ac.channel || ':' || ac.account_key || ':' || a.dedupe_key,
+            f.kind, f.created_at
+        FROM feed_legacy f
+        JOIN article_legacy a ON a.id = f.article_id
+        JOIN account_legacy ac ON ac.id = a.account_id;
+
+        DROP TABLE feed_legacy;
+        DROP TABLE article_legacy;
+        DROP TABLE account_legacy;
+        COMMIT;
+        """
+    )
+
+
+# ---------------------------------------------------------------------------
+# 写入
+# ---------------------------------------------------------------------------
 
 
 def upsert_account(
@@ -168,11 +243,11 @@ def upsert_account(
     account_key: str,
     display_name: str,
     now: str,
-) -> tuple[int, bool]:
-    """返回 (account_id, 是否新建)。名称变化只更新，不发 feed 事件。"""
+) -> bool:
+    """返回是否新建。名称变化只更新展示名；重新出现时恢复 active=1。"""
 
     row = conn.execute(
-        "SELECT id, display_name, active FROM account "
+        "SELECT display_name, active FROM account "
         "WHERE channel = ? AND account_key = ?",
         (channel, account_key),
     ).fetchone()
@@ -180,17 +255,162 @@ def upsert_account(
     if row is not None:
         if row["display_name"] != display_name or not row["active"]:
             conn.execute(
-                "UPDATE account SET display_name = ?, active = 1 WHERE id = ?",
-                (display_name, row["id"]),
+                "UPDATE account SET display_name = ?, active = 1 "
+                "WHERE channel = ? AND account_key = ?",
+                (display_name, channel, account_key),
             )
-        return int(row["id"]), False
+        return False
 
-    cursor = conn.execute(
+    conn.execute(
         "INSERT INTO account (channel, account_key, display_name, created_at) "
         "VALUES (?, ?, ?, ?)",
         (channel, account_key, display_name, now),
     )
-    return int(cursor.lastrowid), True
+    return True
+
+
+def _insert_feed(
+    conn: sqlite3.Connection,
+    key: str,
+    kind: str,
+    now: str,
+) -> None:
+    conn.execute(
+        "INSERT INTO feed (article_key, kind, created_at) VALUES (?, ?, ?)",
+        (key, kind, now),
+    )
+
+
+def upsert_article(
+    conn: sqlite3.Connection,
+    channel: str,
+    account_key: str,
+    dedupe_key: str,
+    fields: dict[str, Any],
+    now: str,
+) -> tuple[str, str]:
+    """插入新文章；**已存在就直接跳过，不更新**。
+
+    按用户 2026-11-23 的决定：文章抓到就不更新（内容稳定），
+    所以不存在 "updated" 事件，重复抓到的同一篇直接返回空 kind。
+
+    Returns:
+        (article_key, "new" | "")
+    """
+
+    key = article_key(channel, account_key, dedupe_key)
+    exists = conn.execute(
+        "SELECT 1 FROM article WHERE article_key = ?", (key,)
+    ).fetchone()
+    if exists is not None:
+        return key, ""
+
+    published_at = fields.get("published_at") or now
+    conn.execute(
+        "INSERT INTO article ("
+        "article_key, channel, account_key, dedupe_key, url, url_status, "
+        "title, summary, summary_status, cover_url, published_at, first_seen_at"
+        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            key,
+            channel,
+            account_key,
+            dedupe_key,
+            fields.get("url"),
+            "ready" if fields.get("url") else fields.get("url_status", "pending"),
+            fields.get("title"),
+            fields.get("summary"),
+            fields.get("summary_status")
+            or ("ready" if fields.get("summary") else "pending"),
+            fields.get("cover_url"),
+            published_at,
+            now,
+        ),
+    )
+    _insert_feed(conn, key, "new", now)
+    return key, "new"
+
+
+def apply_enrichment(
+    conn: sqlite3.Connection,
+    key: str,
+    *,
+    summary: str | None,
+    url: str | None,
+    cover_url: str | None,
+    now: str,
+) -> bool:
+    """手动补全：把缺的字段填上，**不发 feed 事件**。
+
+    只填空，不覆盖已有值；返回是否真的写入了东西。
+    """
+
+    row = conn.execute(
+        "SELECT * FROM article WHERE article_key = ?", (key,)
+    ).fetchone()
+    if row is None:
+        return False
+
+    updates: dict[str, Any] = {}
+    if summary and not row["summary"]:
+        updates["summary"] = summary
+        updates["summary_status"] = "ready"
+    if url and not row["url"]:
+        updates["url"] = url
+        updates["url_status"] = "ready"
+    if cover_url and not row["cover_url"]:
+        updates["cover_url"] = cover_url
+
+    if not updates:
+        return False
+
+    set_clause = ", ".join(f"{name} = ?" for name in updates)
+    conn.execute(
+        f"UPDATE article SET {set_clause} WHERE article_key = ?",
+        (*updates.values(), key),
+    )
+    return True
+
+
+def mark_enrichment_failed(
+    conn: sqlite3.Connection,
+    key: str,
+    *,
+    now: str,
+) -> None:
+    """补全失败：标记 failed，控制台可以看到"补过但没有"。"""
+
+    conn.execute(
+        "UPDATE article SET summary_status = 'failed' WHERE article_key = ?",
+        (key,),
+    )
+
+
+def count_rows(conn: sqlite3.Connection, table: str) -> int:
+    if table not in {"account", "article", "feed"}:
+        raise ValueError(f"不支持的表：{table}")
+    return int(conn.execute(f"SELECT COUNT(*) AS n FROM {table}").fetchone()["n"])
+
+
+# ---------------------------------------------------------------------------
+# 查询（客户端游标是 feed.seq）
+# ---------------------------------------------------------------------------
+
+FEED_COLUMNS = """
+    f.seq              AS seq,
+    f.kind             AS kind,
+    f.created_at       AS ingested_at,
+    a.article_key      AS article_key,
+    a.dedupe_key       AS dedupe_key,
+    a.url              AS url,
+    a.url_status       AS url_status,
+    a.title            AS title,
+    a.summary          AS summary,
+    a.summary_status   AS summary_status,
+    a.cover_url        AS cover_url,
+    a.published_at     AS published_at,
+    a.first_seen_at    AS first_seen_at
+"""
 
 
 def find_account(
@@ -204,232 +424,12 @@ def find_account(
     ).fetchone()
 
 
-def _insert_feed(
-    conn: sqlite3.Connection,
-    account_id: int,
-    article_id: int,
-    kind: str,
-    now: str,
-) -> None:
-    conn.execute(
-        "INSERT INTO feed (account_id, article_id, kind, created_at) "
-        "VALUES (?, ?, ?, ?)",
-        (account_id, article_id, kind, now),
-    )
-
-
-def upsert_article(
-    conn: sqlite3.Connection,
-    account_id: int,
-    dedupe_key: str,
-    fields: dict[str, Any],
-    now: str,
-) -> tuple[int, str]:
-    """返回 (article_id, kind)。
-
-    kind 为 'new' / 'updated' / ''（无变化）。
-    """
-
-    row = conn.execute(
-        "SELECT * FROM article WHERE account_id = ? AND dedupe_key = ?",
-        (account_id, dedupe_key),
-    ).fetchone()
-
-    if row is None:
-        url = fields.get("url")
-        values = (
-            url,
-            "ready" if url else fields.get("url_status", "pending"),
-            fields.get("title"),
-            fields.get("summary"),
-            fields.get("cover_url"),
-            fields.get("author"),
-            fields.get("published_at"),
-            fields.get("read_num"),
-            fields.get("like_num"),
-        )
-        cursor = conn.execute(
-            "INSERT INTO article ("
-            "account_id, dedupe_key, url, url_status, title, summary, cover_url, "
-            "author, published_at, read_num, like_num, "
-            "first_seen_at, updated_at, last_seen_at"
-            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (account_id, dedupe_key, *values, now, now, now),
-        )
-        article_id = int(cursor.lastrowid)
-        _insert_feed(conn, account_id, article_id, "new", now)
-        return article_id, "new"
-
-    article_id = int(row["id"])
-
-    # 关键：wechrss 里经常是空值；空值不能覆盖我们已经补好的字段。
-    # 例如 /review/single 补的 summary，不能被下一次同步的 NULL 清掉。
-    merged_url = fields.get("url") or row["url"]
-    merged = {
-        "url": merged_url,
-        "url_status": "ready" if merged_url else "pending",
-        "title": fields.get("title") or row["title"],
-        "summary": fields.get("summary") or row["summary"],
-        "cover_url": fields.get("cover_url") or row["cover_url"],
-        "author": fields.get("author") or row["author"],
-        "published_at": fields.get("published_at") or row["published_at"],
-        "read_num": (
-            fields.get("read_num")
-            if fields.get("read_num") is not None
-            else row["read_num"]
-        ),
-        "like_num": (
-            fields.get("like_num")
-            if fields.get("like_num") is not None
-            else row["like_num"]
-        ),
-    }
-
-    values = (
-        merged["url"],
-        merged["url_status"],
-        merged["title"],
-        merged["summary"],
-        merged["cover_url"],
-        merged["author"],
-        merged["published_at"],
-        merged["read_num"],
-        merged["like_num"],
-    )
-
-    changed = any(row[field] != merged[field] for field in MEANINGFUL_FIELDS)
-
-    if changed:
-        conn.execute(
-            "UPDATE article SET "
-            "url = ?, url_status = ?, title = ?, summary = ?, cover_url = ?, "
-            "author = ?, published_at = ?, read_num = ?, like_num = ?, "
-            "updated_at = ?, last_seen_at = ? "
-            "WHERE id = ?",
-            (*values, now, now, article_id),
-        )
-        _insert_feed(conn, account_id, article_id, "updated", now)
-        return article_id, "updated"
-
-    # 只有阅读数/点赞数/“最近看到时间”变化：更新字段，不发事件
-    conn.execute(
-        "UPDATE article SET read_num = ?, like_num = ?, last_seen_at = ? WHERE id = ?",
-        (merged["read_num"], merged["like_num"], now, article_id),
-    )
-    return article_id, ""
-
-
-def count_rows(conn: sqlite3.Connection, table: str) -> int:
-    if table not in {"account", "article", "feed"}:
-        raise ValueError(f"不支持的表：{table}")
-    return int(conn.execute(f"SELECT COUNT(*) AS n FROM {table}").fetchone()["n"])
-
-
-def apply_enrichment(
-    conn: sqlite3.Connection,
-    row: sqlite3.Row,
-    *,
-    summary: str | None,
-    url: str | None,
-    cover_url: str | None,
-    published_at: str | None,
-    status: str,
-    now: str,
-) -> bool:
-    """把 `/review/single` 的补全结果写回。
-
-    返回是否产生了“有意义的更新”（summary/url/cover/published_at 变化）。
-    summary_status 无论是否变化都会更新，避免重复请求。
-    """
-
-    updates: dict[str, Any] = {
-        "summary_status": status,
-        "summary_checked_at": now,
-        "last_seen_at": now,
-    }
-    meaningful = False
-
-    if summary and summary != row["summary"]:
-        updates["summary"] = summary
-        meaningful = True
-    if url and url != row["url"]:
-        updates["url"] = url
-        updates["url_status"] = "ready"
-        meaningful = True
-    if cover_url and cover_url != row["cover_url"]:
-        updates["cover_url"] = cover_url
-        meaningful = True
-    if published_at and not row["published_at"]:
-        updates["published_at"] = published_at
-        meaningful = True
-
-    if meaningful:
-        updates["updated_at"] = now
-
-    set_clause = ", ".join(f"{key} = ?" for key in updates)
-    conn.execute(
-        f"UPDATE article SET {set_clause} WHERE id = ?",
-        (*updates.values(), row["id"]),
-    )
-
-    if meaningful:
-        _insert_feed(conn, int(row["account_id"]), int(row["id"]), "updated", now)
-
-    return meaningful
-
-
-def mark_enrichment_failed(
-    conn: sqlite3.Connection,
-    row: sqlite3.Row,
-    now: str,
-) -> None:
-    """单篇补全失败：标记 failed，避免下一轮立刻重复请求。"""
-
-    conn.execute(
-        "UPDATE article SET summary_status = 'failed', summary_checked_at = ?, "
-        "last_seen_at = ? WHERE id = ?",
-        (now, now, row["id"]),
-    )
-
-
-# ---------------------------------------------------------------------------
-# 查询接口用的只读辅助函数
-# ---------------------------------------------------------------------------
-#
-# 客户端游标是 feed.seq，所以所有查询都以 feed 为主表：
-# - 增量拉取：feed.seq > cursor，按 seq 升序；
-# - 最新 N 篇：每篇文章只取它“最后一次事件”，再按 seq 倒排取 N 篇。
-#
-# 返回的列名故意和 API 的 item 字段接近，减少路由里再做一层映射。
-
-FEED_COLUMNS = """
-    f.seq              AS seq,
-    f.kind             AS kind,
-    f.created_at       AS ingested_at,
-    a.id               AS article_id,
-    a.dedupe_key       AS dedupe_key,
-    a.url              AS url,
-    a.url_status       AS url_status,
-    a.title            AS title,
-    a.summary          AS summary,
-    a.summary_status   AS summary_status,
-    a.cover_url        AS cover_url,
-    a.published_at     AS published_at,
-    a.first_seen_at    AS first_seen_at,
-    a.updated_at       AS updated_at
-"""
-
-
 def find_accounts_by_name(
     conn: sqlite3.Connection,
     channel: str,
     display_name: str,
 ) -> list[sqlite3.Row]:
-    """按展示名查公众号。
-
-    展示名允许重复（不同公众号可能重名），所以返回列表；
-    路由层要判断“0 个 / 1 个 / 多个”三种情况。
-    """
+    """按展示名查公众号；允许重名，路由层决定 0/1/多。"""
 
     return conn.execute(
         "SELECT * FROM account "
@@ -438,18 +438,19 @@ def find_accounts_by_name(
     ).fetchall()
 
 
+def list_accounts(conn: sqlite3.Connection, channel: str) -> list[sqlite3.Row]:
+    return conn.execute(
+        "SELECT * FROM account WHERE channel = ? ORDER BY display_name",
+        (channel,),
+    ).fetchall()
+
+
 def deactivate_missing_accounts(
     conn: sqlite3.Connection,
     channel: str,
     active_keys: set[str],
 ) -> int:
-    """把 wechrss 里已经不存在的公众号标记为 inactive。
-
-    只标记，不删除本地文章/feed：
-    - 终端不应再拉到一个已经被浏览器端删除的号；
-    - 如果以后重新添加同一个 book_id，`upsert_account` 会把 active 改回 1，
-      历史文章仍然在。
-    """
+    """把已经不存在的公众号标记为 inactive（历史文章保留）。"""
 
     keys = sorted(active_keys)
     if keys:
@@ -469,73 +470,97 @@ def deactivate_missing_accounts(
     return cursor.rowcount
 
 
-def max_feed_seq(conn: sqlite3.Connection, account_id: int) -> int:
-    """该公众号当前最大的 feed 游标；没有事件时返回 0。"""
+def max_feed_seq(
+    conn: sqlite3.Connection,
+    channel: str,
+    account_key: str,
+) -> int:
+    """该来源当前最大的 feed 游标；没有事件时返回 0。"""
 
     row = conn.execute(
-        "SELECT COALESCE(MAX(seq), 0) AS seq FROM feed WHERE account_id = ?",
-        (account_id,),
+        "SELECT COALESCE(MAX(f.seq), 0) AS seq "
+        "FROM feed f JOIN article a ON a.article_key = f.article_key "
+        "WHERE a.channel = ? AND a.account_key = ?",
+        (channel, account_key),
     ).fetchone()
     return int(row["seq"])
 
 
 def select_feed_events(
     conn: sqlite3.Connection,
-    account_id: int,
+    channel: str,
+    account_key: str,
     cursor: int,
     limit: int,
 ) -> list[sqlite3.Row]:
-    """增量事件：seq > cursor，按 seq 升序。
-
-    调用方通常传 limit+1 来判断 has_more。
-    """
+    """增量事件：seq > cursor，按 seq 升序。"""
 
     return conn.execute(
         f"""
         SELECT {FEED_COLUMNS}
         FROM feed f
-        JOIN article a ON a.id = f.article_id
-        WHERE f.account_id = ? AND f.seq > ?
+        JOIN article a ON a.article_key = f.article_key
+        WHERE a.channel = ? AND a.account_key = ? AND f.seq > ?
         ORDER BY f.seq ASC
         LIMIT ?
         """,
-        (account_id, cursor, limit),
+        (channel, account_key, cursor, limit),
     ).fetchall()
 
 
 def select_latest_articles(
     conn: sqlite3.Connection,
-    account_id: int,
+    channel: str,
+    account_key: str,
     limit: int,
 ) -> list[sqlite3.Row]:
-    """每篇文章只保留最后一次事件，取最新的 limit 篇，按 seq 升序返回。
-
-    为什么要“每篇最后一次事件”：
-    - 一篇文章可能先后有 new、updated 多条事件；
-    - latest 接口表达的是“这个号最新的 N 篇文章”，不是“最新 N 条事件”；
-    - 取最后一次事件，客户端拿到的 kind 和元数据都是最新的。
-
-    内层按 max_seq 倒序取 N 篇，外层再按 seq 升序，
-    这样返回顺序和增量接口一致，客户端不用区分两种排序。
-    """
+    """每篇文章只保留最后一次事件，取最新 limit 篇，按 seq 升序返回。"""
 
     return conn.execute(
         f"""
         SELECT {FEED_COLUMNS}
         FROM feed f
-        JOIN article a ON a.id = f.article_id
+        JOIN article a ON a.article_key = f.article_key
         JOIN (
-            SELECT article_id, MAX(seq) AS max_seq
-            FROM feed
-            WHERE account_id = ?
-            GROUP BY article_id
+            SELECT f2.article_key AS article_key, MAX(f2.seq) AS max_seq
+            FROM feed f2
+            JOIN article a2 ON a2.article_key = f2.article_key
+            WHERE a2.channel = ? AND a2.account_key = ?
+            GROUP BY f2.article_key
             ORDER BY max_seq DESC
             LIMIT ?
         ) newest ON newest.max_seq = f.seq
         ORDER BY f.seq ASC
         """,
-        (account_id, limit),
+        (channel, account_key, limit),
     ).fetchall()
+
+
+def get_article(conn: sqlite3.Connection, key: str) -> sqlite3.Row | None:
+    return conn.execute(
+        "SELECT a.*, ac.display_name AS account_name, "
+        "COALESCE(a.published_at, a.first_seen_at) AS sort_key "
+        "FROM article a JOIN account ac "
+        "ON ac.channel = a.channel AND ac.account_key = a.account_key "
+        "WHERE a.article_key = ?",
+        (key,),
+    ).fetchone()
+
+
+def get_setting(conn: sqlite3.Connection, key: str, default: str = "") -> str:
+    row = conn.execute(
+        "SELECT value FROM app_meta WHERE key = ?", (key,)
+    ).fetchone()
+    return str(row["value"]) if row is not None else default
+
+
+def set_setting(conn: sqlite3.Connection, key: str, value: str) -> None:
+    conn.execute(
+        "INSERT INTO app_meta (key, value) VALUES (?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (key, value),
+    )
+    conn.commit()
 
 
 # ---------------------------------------------------------------------------
@@ -554,10 +579,7 @@ def log_request(
     account: str | None,
     now: str,
 ) -> None:
-    """写一条访问日志。
-
-    不记录 API key、请求体、响应体；`account` 只取查询参数里的公众号标识。
-    """
+    """写一条访问日志；不记 API key、请求体、响应体。"""
 
     conn.execute(
         "INSERT INTO request_log "
@@ -578,10 +600,7 @@ def ban_ip(
     now: str,
     created_by: str = "auto",
 ) -> int:
-    """封禁/续期一个 IP，返回新的 until_epoch。
-
-    已有更长的封禁时保留更长的那个，避免自动封禁把手工长期封禁缩短。
-    """
+    """封禁/续期一个 IP，返回新的 until_epoch。"""
 
     until = now_epoch + max(1, int(seconds))
     conn.execute(

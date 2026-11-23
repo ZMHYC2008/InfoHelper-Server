@@ -84,14 +84,14 @@ def patch_fetch(monkeypatch):
 
 
 def run_source(db_file, source, with_body=True):
-    """跑一个栏目，返回 (stats, account_id)。
+    """跑一个栏目，返回 stats。
 
-    注意：dedupe_key 现在带栏目前缀（`<栏目key>:<文章id>`），
-    因为所有栏目共用一个 account。
+    `account_key` 是部门 key（`jwc`），一个部门可能挂多个栏目；
+    `dedupe_key` 是博达文章 id（`a<数字>`），跨栏目稳定。
     """
     conn = dbmod.connect(db_file)
     try:
-        account_id, _ = dbmod.upsert_account(
+        dbmod.upsert_account(
             conn, ingest.CHANNEL, "jwc", "教务处", dbmod.now_iso()
         )
         stats = ingest.SiteIngestStats()
@@ -99,24 +99,25 @@ def run_source(db_file, source, with_body=True):
         ingest.fetch_source(
             source,
             conn,
-            account_id=account_id,
+            account_key="jwc",
             now=dbmod.now_iso(),
             stats=stats,
             with_body=with_body,
         )
         conn.commit()
-        return stats, account_id
+        return stats
     finally:
         conn.close()
 
 
-def row_for(db_file, source, article_id: str):
-    """按 dedupe_key 取一行。dedupe_key 现在是 `a<文章id>`。"""
+def row_for(db_file, source, dedupe_key: str):
+    """按 (channel, account_key, dedupe_key) 取一行。"""
     conn = dbmod.connect(db_file)
     try:
         return conn.execute(
-            "SELECT title, summary, published_at FROM article WHERE dedupe_key = ?",
-            (article_id,),
+            "SELECT title, summary, published_at FROM article "
+            "WHERE channel = ? AND account_key = 'jwc' AND dedupe_key = ?",
+            (ingest.CHANNEL, dedupe_key),
         ).fetchone()
     finally:
         conn.close()
@@ -175,7 +176,7 @@ def test_fetch_source_ingests_new_articles(db_file, source, patch_fetch):
         )
     )
 
-    stats, _ = run_source(db_file, source)
+    stats = run_source(db_file, source)
 
     assert stats.new == 2
     assert len(fetcher.article_calls) == 2
@@ -220,7 +221,7 @@ def test_second_run_skips_existing_without_fetching_body(
     assert len(fetcher.article_calls) == 2
 
     fetcher.article_calls.clear()
-    stats, _ = run_source(db_file, source)
+    stats = run_source(db_file, source)
 
     assert stats.new == 0
     assert stats.skipped == 2
@@ -246,7 +247,7 @@ def test_stops_after_consecutive_seen(db_file, source, patch_fetch):
     run_source(db_file, source)
 
     # 第二轮：页面上还是这 10 条，跑完前 5 条就停
-    stats, _ = run_source(db_file, source)
+    stats = run_source(db_file, source)
     assert stats.new == 0
     assert stats.skipped == 5
     assert stats.pages == 1
@@ -259,7 +260,7 @@ def test_body_fetch_failure_still_ingests(db_file, source, patch_fetch):
     html = '<a href="/2026/1119/c1a100/page.htm">标题</a><span>2026-11-19</span>'
     patch_fetch(FakeFetcher({f"{BASE}/list.htm": html}))
 
-    stats, _ = run_source(db_file, source)
+    stats = run_source(db_file, source)
     assert stats.new == 1
 
     row = row_for(db_file, source, "a100")
@@ -269,7 +270,7 @@ def test_body_fetch_failure_still_ingests(db_file, source, patch_fetch):
 
 def test_list_fetch_failure_counts_error(db_file, source, patch_fetch):
     patch_fetch(FakeFetcher({}))
-    stats, _ = run_source(db_file, source)
+    stats = run_source(db_file, source)
     assert stats.errors == 1
     assert stats.new == 0
 
@@ -312,7 +313,7 @@ def test_empty_second_page_stops(db_file, source, patch_fetch):
         )
     )
 
-    stats, _ = run_source(db_file, source)
+    stats = run_source(db_file, source)
     assert stats.new == 1
     assert stats.errors == 0
     assert stats.pages == 2
@@ -324,7 +325,7 @@ def test_no_body_mode_skips_article_fetch(db_file, source, patch_fetch):
         FakeFetcher({f"{BASE}/list.htm": LIST_PAGE.format(c="c1", a1="1", a2="2")})
     )
 
-    stats, _ = run_source(db_file, source, with_body=False)
+    stats = run_source(db_file, source, with_body=False)
     assert stats.new == 2
     assert fetcher.article_calls == []
 

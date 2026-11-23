@@ -85,30 +85,14 @@ def make_config(tmp_path: Path, security: SecurityConfig | None = None) -> AppCo
     )
 
 
-class FakeIntegration:
-    def add_account(self, **_: Any) -> dict[str, Any]:
-        return {
-            "ok": True,
-            "status": "added",
-            "account": {"book_id": "MP_WXS_1", "name": "测试号"},
-            "account_issue": None,
-            "wechrss_version": "4.2.0",
-        }
-
-
 def make_client(
     tmp_path: Path,
     *,
     security: SecurityConfig | None = None,
     client_ip: tuple[str, int] = (PUBLIC_IP, 12345),
-    integration: Any | None = None,
 ) -> TestClient:
     config = make_config(tmp_path, security)
-    app = create_app(
-        config,
-        State(service_id="service-id"),
-        integration=integration or FakeIntegration(),
-    )
+    app = create_app(config, State(service_id="service-id"))
     return TestClient(app, client=client_ip)
 
 

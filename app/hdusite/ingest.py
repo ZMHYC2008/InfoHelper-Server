@@ -36,7 +36,6 @@ import time
 from dataclasses import dataclass
 from urllib.parse import urljoin
 
-from app.article_body import ensure_body_column, set_body
 from app.db import connect, init_db, now_iso, upsert_account, upsert_article
 from app.hdusite import boda
 from app.hdusite.sources import (
@@ -204,46 +203,20 @@ def _fetch_body(url: str, stats: SiteIngestStats) -> tuple[str | None, str | Non
 
 def _fetch_article_full(
     url: str, stats: SiteIngestStats
-) -> tuple[str | None, str | None, str | None]:
-    """抓正文，返回 (摘要, 封面, **全文**)。
+) -> tuple[str | None, str | None]:
+    """抓正文，返回 (摘要, 封面)。
 
-    和 [_fetch_body] 的区别只有多返回全文。
-
-    ## 为什么要把全文存下来
-
-    AI 标注需要读全文。实测 25 篇里 **16 篇的截止日期在第 160 字之后**，
-    只给摘要的话 AI 会返回 `deadline=None`，而"9月28日截止"
-    恰恰是这类通知唯一有价值的信息。
-
-    存全文的代价：一篇文章平均 600~1300 字，几百篇不到 1 MB。
+    兼容旧调用点：正文**不存库**（2026-11-23 决定，body 列已删）。
+    抓正文只是为了截摘要、取封面，抓完就丢。
     """
-    try:
-        status, html = boda.fetch_text(url)
-    except Exception as exc:  # noqa: BLE001
-        logger.debug("正文抓取失败 %s：%s", url, exc)
-        stats.errors += 1
-        return None, None, None
-
-    if status != 200:
-        stats.errors += 1
-        return None, None, None
-
-    article = boda.extract_article(html, url)
-    cover = _first_image(html, url, has_text=bool((article.text or "").strip()))
-
-    summary = boda.make_summary(article.text)
-    if summary is None and article.attachments:
-        summary = boda.attachment_names(article.attachments) or None
-
-    body = article.text or None
-    return summary, cover, body
+    return _fetch_body(url, stats)
 
 
 def fetch_source(
     source,
     conn: sqlite3.Connection,
     *,
-    account_id: int,
+    account_key: str,
     now: str,
     stats: SiteIngestStats,
     with_body: bool = True,
@@ -252,12 +225,8 @@ def fetch_source(
 
     ## 一个部门多个栏目
 
-    调用方（[run_once]）对每个栏目调用一次，但 `account_id` 是**同一个部门的**。
-    所以：
-
-    - 同一篇通知发在部门内两个栏目 → `dedupe_key` 相同 → 合并成一行
-    - URL 保留**先抓到的那个**（`upsert_article` 只在 url 非空时更新；
-      两条 URL 都非空，所以第二遍不会覆盖）
+    调用方（[run_once]）对每个栏目调用一次，但 `account_key` 是**同一个部门的**。
+    同一篇通知发在部门内两个栏目 → `dedupe_key` 相同 → 合并成一行。
 
     ## 增量
 
@@ -301,8 +270,9 @@ def fetch_source(
             key = article_key(item.url)
 
             exists = conn.execute(
-                "SELECT id FROM article WHERE account_id = ? AND dedupe_key = ?",
-                (account_id, key),
+                "SELECT 1 FROM article "
+                "WHERE channel = ? AND account_key = ? AND dedupe_key = ?",
+                (CHANNEL, account_key, key),
             ).fetchone()
             if exists is not None:
                 stats.skipped += 1
@@ -314,9 +284,9 @@ def fetch_source(
             consecutive_seen = 0
             page_has_new = True
 
-            summary = cover = body = None
+            summary = cover = None
             if with_body:
-                summary, cover, body = _fetch_article_full(item.url, stats)
+                summary, cover = _fetch_article_full(item.url, stats)
 
             fields = {
                 "url": item.url,
@@ -324,18 +294,13 @@ def fetch_source(
                 "title": item.title,
                 "summary": summary,
                 "cover_url": cover,
-                "author": None,
                 "published_at": item.published_at,
-                "read_num": None,
-                "like_num": None,
             }
-            article_id, kind = upsert_article(conn, account_id, key, fields, now)
+            _, kind = upsert_article(
+                conn, CHANNEL, account_key, key, fields, now
+            )
             if kind == "new":
                 stats.new += 1
-            # 全文单独写：`upsert_article` 的字段集是 `feed` 那套契约的，
-            # 加一列正文进去会让两边耦合
-            if body is not None:
-                set_body(conn, article_id, body)
 
         if not page_has_new:
             break
@@ -380,27 +345,20 @@ def run_once(
 
     conn = connect(db_file)
     try:
-        ensure_body_column(conn)
-
-        # 先确保部门 account 都存在
-        account_ids: dict[str, int] = {}
+        # 先确保部门 account 都存在（account_key = 部门 key）
         for dept in departments:
-            account_id, _ = upsert_account(
-                conn, CHANNEL, dept.key, dept.name, now
-            )
-            account_ids[dept.key] = account_id
+            upsert_account(conn, CHANNEL, dept.key, dept.name, now)
         conn.commit()
 
         for source in sources:
             stats.sources += 1
-            account_id = account_ids.get(source.dept)
-            if account_id is None:
+            if source.dept not in dept_keys:
                 continue
             try:
                 fetch_source(
                     source,
                     conn,
-                    account_id=account_id,
+                    account_key=source.dept,
                     now=now,
                     stats=stats,
                     with_body=with_body,
@@ -429,7 +387,7 @@ def ensure_accounts(db_file) -> int:
     created = 0
     try:
         for dept in ALL_DEPARTMENTS:
-            _, is_new = upsert_account(
+            is_new = upsert_account(
                 conn, CHANNEL, dept.key, dept.name, now
             )
             if is_new:

@@ -13,16 +13,11 @@
 2. 提供正文全文（客户端解析 + AI 分析用）
 
 **分类、概括、记忆全部在客户端做**，用用户自己的 DeepSeek key。
-服务端不产生 `annotation`。
 
-## 发送人
+## 身份
 
-```json
-{"key": "jwc", "name": "教务处", "channel": "site",
- "kind": "部门", "avatar_seed": "jwc"}
-```
-
-`kind` 取值：`公众号` / `部门` / `AI`（AI 由客户端自己产生，服务端没有）。
+`id` 是 `article_key`（`<channel>:<account_key>:<dedupe_key>`），稳定、可跨库。
+不再有自增 article_id。
 
 ## 为什么不返回 deadline
 
@@ -32,7 +27,6 @@
 > 甚至自己定日历的。」
 
 截止时间应该在 AI 生成的概括文字里，不是一个结构化字段。
-结构化的日期由客户端的 `CalendarWriter` 直接写系统日历。
 """
 
 from __future__ import annotations
@@ -40,24 +34,20 @@ from __future__ import annotations
 import sqlite3
 from typing import Any
 
-from app.feed import (
-    dedupe_by_article,
-    make_cursor,
-    parse_cursor,
-)
+from app.feed import dedupe_by_article, make_cursor, parse_cursor
 
 POST_COLUMNS = """
-    a.id            AS article_id,
+    a.article_key   AS article_key,
+    a.dedupe_key    AS dedupe_key,
     a.url           AS url,
     a.url_status    AS url_status,
     a.title         AS title,
     a.summary       AS summary,
     a.cover_url     AS cover_url,
-    a.author        AS author,
     a.published_at  AS published_at,
     a.first_seen_at AS first_seen_at,
-    ac.channel      AS channel,
-    ac.account_key  AS account_key,
+    a.channel       AS channel,
+    a.account_key   AS account_key,
     ac.display_name AS account_name
 """
 
@@ -66,8 +56,8 @@ def _sender(channel: str, account_key: str, account_name: str) -> dict[str, Any]
     """发送人。
 
     `avatar_seed` 给客户端生成占位头像用（按 key 哈希到一组颜色 + 首字）。
-    我们没有头像资源，也不该为每个公众号抓头像 —— 那是额外的脆弱依赖。
     """
+
     if channel == "wechat":
         kind = "公众号"
     elif channel == "site":
@@ -88,29 +78,30 @@ def select_posts(
     *,
     channel: str | None,
     account_keys: list[str] | None,
-    cursor: tuple[str, int] | None,
+    cursor: tuple[str, str] | None,
     limit: int,
 ) -> list[sqlite3.Row]:
     """取一页动态，按发布时间倒序。"""
+
     where = ["1 = 1"]
     params: list[Any] = []
 
     if channel:
-        where.append("ac.channel = ?")
+        where.append("a.channel = ?")
         params.append(channel)
 
     if account_keys:
         placeholders = ",".join("?" * len(account_keys))
-        where.append(f"ac.account_key IN ({placeholders})")
+        where.append(f"a.account_key IN ({placeholders})")
         params.extend(account_keys)
 
     if cursor is not None:
-        ts, aid = cursor
+        ts, key = cursor
         where.append(
             "(COALESCE(a.published_at, a.first_seen_at) < ? OR "
-            "(COALESCE(a.published_at, a.first_seen_at) = ? AND a.id < ?))"
+            "(COALESCE(a.published_at, a.first_seen_at) = ? AND a.article_key < ?))"
         )
-        params.extend([ts, ts, aid])
+        params.extend([ts, ts, key])
 
     params.append(limit * 3)
 
@@ -118,9 +109,9 @@ def select_posts(
         SELECT {POST_COLUMNS},
                COALESCE(a.published_at, a.first_seen_at) AS sort_key
         FROM article a
-        JOIN account ac ON ac.id = a.account_id
+        JOIN account ac ON ac.channel = a.channel AND ac.account_key = a.account_key
         WHERE {' AND '.join(where)}
-        ORDER BY sort_key DESC, a.id DESC
+        ORDER BY sort_key DESC, a.article_key DESC
         LIMIT ?
     """
     rows = conn.execute(sql, params).fetchall()
@@ -128,10 +119,10 @@ def select_posts(
 
 
 def post_payload(row: sqlite3.Row) -> dict[str, Any]:
-    article_id = int(row["article_id"])
+    key = str(row["article_key"])
     sort_key = row["sort_key"]
     return {
-        "id": f"article:{article_id}",
+        "id": key,
         "kind": "article",
         "sender": _sender(row["channel"], row["account_key"], row["account_name"]),
         "title": row["title"],
@@ -139,24 +130,18 @@ def post_payload(row: sqlite3.Row) -> dict[str, Any]:
         "cover_url": row["cover_url"],
         "url": row["url"],
         "url_status": row["url_status"],
-        "author": row["author"],
         "published_at": row["published_at"],
-        "cursor": make_cursor(sort_key, article_id),
+        "cursor": make_cursor(sort_key, key),
     }
 
 
 def post_stats(conn: sqlite3.Connection) -> dict[str, int]:
-    """按渠道统计，给客户端的"订阅了哪些来源"用。
+    """按渠道统计；**不统计分类**（分类是客户端算的）。"""
 
-    **不统计分类** —— 分类是客户端算的，服务端不知道。
-    """
-    total = int(
-        conn.execute("SELECT COUNT(*) AS n FROM article").fetchone()["n"]
-    )
+    total = int(conn.execute("SELECT COUNT(*) AS n FROM article").fetchone()["n"])
     by_channel: dict[str, int] = {}
     for row in conn.execute(
-        "SELECT ac.channel, COUNT(*) AS n FROM article a "
-        "JOIN account ac ON ac.id = a.account_id GROUP BY ac.channel"
+        "SELECT channel, COUNT(*) AS n FROM article GROUP BY channel"
     ):
         by_channel[row["channel"]] = int(row["n"])
     return {"total": total, "by_channel": by_channel}

@@ -10,3 +10,7 @@ client_cache.json
 client_state.json
 dist/
 *.log
+# natapp 是外部二进制，自己下载后放这里即可，不进 git
+external/natapp/*.exe
+# wechrss 上游只作对照参考（内化后不再运行），验证通过后删除；不进版本库
+external/wechrss/

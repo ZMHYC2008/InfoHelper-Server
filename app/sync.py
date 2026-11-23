@@ -1,0 +1,303 @@
+"""微信渠道同步：抓取 → `data/info.db`。
+
+这是 wechrss 内化后的**唯一**微信入库路径：
+
+```text
+CredentialStore(credentials.json)
+        │
+        ▼
+WeReadMobileClient.get_articles(book_id)
+        │
+        ▼
+db.upsert_article(...)  —— 只发 new，不更新
+```
+
+不再有 `wechat_mp.db`、不再有 ingest 轮询、不再有 Scheduler。
+调度由 supervisor（或控制台）调用 `run_once` / `run_forever`。
+
+## 风控
+
+`AuthExpiredError` → 续期一次再重试；`RiskControlError` → 直接停，
+把 `account_issue` 写进 `app_meta`，不重试、不换号。
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import logging
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from app.config import AppConfig, load_config
+from app.db import (
+    connect,
+    find_account,
+    init_db,
+    list_accounts,
+    now_iso,
+    set_setting,
+    to_iso,
+    upsert_account,
+    upsert_article,
+)
+from app.wechat.auth import CredentialStore, LoginManager, WeReadAuthClient
+from app.wechat.client import WeReadMobileClient
+from app.wechat.errors import (
+    AuthExpiredError,
+    FetcherError,
+    RiskControlError,
+    WeReadAuthError,
+)
+from app.wechat.limiter import PolicyLimiter
+
+logger = logging.getLogger("infohelper.sync")
+
+# 一个进程内共享的限速器：所有账号、所有请求都走同一间隔
+_limiter_lock = threading.Lock()
+_limiter: PolicyLimiter | None = None
+
+
+def shared_limiter(config: AppConfig) -> PolicyLimiter:
+    global _limiter
+    with _limiter_lock:
+        if _limiter is None:
+            _limiter = PolicyLimiter(config.wechrss.request_interval_seconds)
+        return _limiter
+
+
+@dataclass
+class SyncStats:
+    book_id: str
+    status: str = "ok"  # ok / auth_expired / risk_control / error
+    received: int = 0
+    new: int = 0
+    message: str = ""
+    errors: list[str] = field(default_factory=list)
+
+    def summary(self) -> str:
+        base = (
+            f"book={self.book_id} status={self.status} "
+            f"received={self.received} new={self.new}"
+        )
+        if self.message:
+            base += f" msg={self.message}"
+        return base
+
+
+def _make_client(
+    config: AppConfig,
+    store: CredentialStore,
+    *,
+    record=None,
+) -> WeReadMobileClient:
+    record = record or store.get_record()
+    return WeReadMobileClient(
+        record.accessToken,
+        record.vid,
+        timeout=config.wechrss.timeout_seconds,
+        limiter=shared_limiter(config),
+    )
+
+
+def _fetch_articles(
+    config: AppConfig,
+    store: CredentialStore,
+    book_id: str,
+    *,
+    limit: int,
+    auth_client: WeReadAuthClient,
+) -> list:
+    """拉一页文章；登录失效时续期一次再重试。"""
+
+    try:
+        client = _make_client(config, store)
+        return client.get_articles(book_id, count=limit, synckey=0)
+    except AuthExpiredError:
+        logger.warning("%s：登录失效，尝试续期一次", book_id)
+        try:
+            record = store.get_record()
+            refreshed = auth_client.refresh(record)
+            store.save_record(refreshed)
+        except (WeReadAuthError, FetcherError) as exc:
+            raise AuthExpiredError(f"续期失败：{exc}") from exc
+        client = _make_client(config, store, record=refreshed)
+        return client.get_articles(book_id, count=limit, synckey=0)
+
+
+def sync_account(
+    config: AppConfig,
+    book_id: str,
+    *,
+    limit: int = 20,
+    store: CredentialStore | None = None,
+) -> SyncStats:
+    """同步一个公众号，返回结果。"""
+
+    init_db(config.paths.db_file)
+    store = store or CredentialStore(config.wechrss.credentials)
+    stats = SyncStats(book_id=book_id)
+    auth_client = WeReadAuthClient(timeout=config.wechrss.timeout_seconds)
+    now = now_iso()
+
+    try:
+        articles = _fetch_articles(
+            config, store, book_id, limit=limit, auth_client=auth_client
+        )
+    except RiskControlError as exc:
+        stats.status = "risk_control"
+        stats.message = str(exc)
+    except AuthExpiredError as exc:
+        stats.status = "auth_expired"
+        stats.message = str(exc)
+    except FetcherError as exc:
+        stats.status = "error"
+        stats.message = str(exc)
+    else:
+        stats.received = len(articles)
+        conn = connect(config.paths.db_file)
+        try:
+            # 同步时账号还不存在（例如手动触发）：先用 book_id 占位；
+            # 已存在时不要覆盖真实展示名。
+            if find_account(conn, "wechat", book_id) is None:
+                upsert_account(conn, "wechat", book_id, book_id, now)
+            for article in articles:
+                url = article.url or None
+                fields = {
+                    "url": url,
+                    "url_status": "ready" if url else "pending",
+                    "title": article.title,
+                    "summary": article.summary or None,
+                    "cover_url": article.cover_url or None,
+                    "published_at": to_iso(article.publish_at) or now,
+                }
+                _, kind = upsert_article(
+                    conn, "wechat", book_id, article.review_id, fields, now
+                )
+                if kind == "new":
+                    stats.new += 1
+            set_setting(conn, "account_issue", "")
+            conn.commit()
+        finally:
+            conn.close()
+        return stats
+
+    # 失败：记录账号状态，便于控制台提示
+    conn = connect(config.paths.db_file)
+    try:
+        set_setting(conn, "account_issue", stats.status)
+    finally:
+        conn.close()
+    return stats
+
+
+def run_once(config: AppConfig, book_ids: list[str] | None = None) -> list[SyncStats]:
+    """同步一批公众号；默认取本地所有 active 的微信账号。"""
+
+    if book_ids is None:
+        conn = connect(config.paths.db_file)
+        try:
+            book_ids = [
+                row["account_key"]
+                for row in list_accounts(conn, "wechat")
+                if row["active"]
+            ]
+        finally:
+            conn.close()
+
+    store = CredentialStore(config.wechrss.credentials)
+    results: list[SyncStats] = []
+    for book_id in book_ids:
+        stats = sync_account(config, book_id, store=store)
+        results.append(stats)
+        logger.info("同步完成：%s", stats.summary())
+    return results
+
+
+def run_forever(config: AppConfig) -> None:
+    interval = config.wechrss.ingest_interval_seconds
+    backoff = 5
+    while True:
+        try:
+            results = run_once(config)
+            if any(r.status in {"auth_expired", "risk_control"} for r in results):
+                logger.warning("账号状态异常，暂停一轮；%d 秒后重试", backoff)
+                time.sleep(backoff)
+                backoff = min(backoff * 2, 600)
+                continue
+            backoff = 5
+            time.sleep(interval)
+        except Exception as exc:  # noqa: BLE001
+            logger.error("同步失败：%s；%d 秒后重试", exc, backoff)
+            time.sleep(backoff)
+            backoff = min(backoff * 2, 600)
+
+
+def run_login(config: AppConfig) -> int:
+    """扫码登录：二维码存成 PNG，终端轮询直到成功/过期。
+
+    控制台做好之后，这个函数会被控制台直接调用（二维码用 base64 渲染）。
+    """
+
+    store = CredentialStore(config.wechrss.credentials)
+    auth = WeReadAuthClient(timeout=config.wechrss.timeout_seconds)
+    manager = LoginManager(auth, store.save_record)
+    state = manager.start()
+
+    qr_path = Path(config.paths.data_dir) / "login-qr.png"
+    printed = False
+    deadline = time.time() + 310
+    while time.time() < deadline:
+        state = manager.status()
+        status = state.get("status", "")
+        if state.get("qr") and not printed:
+            _, _, b64 = state["qr"].partition(",")
+            qr_path.parent.mkdir(parents=True, exist_ok=True)
+            qr_path.write_bytes(base64.b64decode(b64))
+            print(f"二维码已保存：{qr_path}")
+            print(f"确认地址：{state.get('confirmUrl', '')}")
+            printed = True
+        print(f"[{status}] {state.get('message', '')}")
+        if status in {"success", "expired", "declined", "cancelled", "error"}:
+            break
+        time.sleep(2)
+    return 0 if state.get("status") == "success" else 1
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="微信读书同步（写入 info.db）")
+    parser.add_argument("--config", default=None)
+    parser.add_argument("--once", action="store_true")
+    parser.add_argument("--loop", action="store_true")
+    parser.add_argument("--book", default=None, help="只同步一个 book_id")
+    parser.add_argument("--login", action="store_true", help="扫码登录微信读书")
+    parser.add_argument("--limit", type=int, default=20)
+    args = parser.parse_args()
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    )
+    config = load_config(args.config)
+
+    if args.login:
+        raise SystemExit(run_login(config))
+
+    if args.loop and not args.once:
+        run_forever(config)
+        return
+
+    books = [args.book] if args.book else None
+    if books:
+        for book in books:
+            print(sync_account(config, book, limit=args.limit).summary())
+        return
+
+    for stats in run_once(config):
+        print(stats.summary())
+
+
+if __name__ == "__main__":
+    main()

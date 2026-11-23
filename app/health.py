@@ -20,7 +20,6 @@ from app.config import AppConfig
 from app.db import init_db
 from app.security import SecurityGuard, SecurityMiddleware
 from app.state import State
-from app.wechrss_client import WechrssIntegration
 
 # 中国没有夏令时，直接用固定 +08:00，避免 Windows 上 zoneinfo 找不到时区数据
 CHINA_TZ = timezone(timedelta(hours=8))
@@ -35,17 +34,14 @@ def _now_iso() -> str:
 def create_app(
     config: AppConfig,
     state: State,
-    *,
-    integration: WechrssIntegration | None = None,
 ) -> FastAPI:
     """构造 FastAPI 应用。
 
-    `integration` 参数用于测试时注入假的 wechrss 客户端；
-    生产环境不传，默认按配置连本机 wechrss。
+    微信抓取已内化（`app/wechat` + `app/sync`），这里不再需要 wechrss 客户端。
     """
 
     # 独立运行 `python -m app.server` 时也要保证表存在；
-    # 如果 supervisor 已经让 ingest 建过表，这里是幂等的。
+    # 如果 supervisor 已经让 sync 建过表，这里是幂等的。
     init_db(config.paths.db_file)
 
     app = FastAPI(
@@ -68,8 +64,7 @@ def create_app(
 
     install_error_handlers(app)
 
-    integration = integration or WechrssIntegration(config.wechrss)
-    app.include_router(build_router(config, integration))
+    app.include_router(build_router(config))
 
     if config.site.enabled:
 

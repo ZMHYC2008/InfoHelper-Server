@@ -1,13 +1,13 @@
-"""supervisor：把 wechrss、本地服务、入库、natapp、地址发布串起来。
+"""supervisor：把本地服务、微信同步、官网抓取、natapp、地址发布串起来。
 
 进程模型：
 
 ```text
 supervisor (run.py)
-├── wechrss web_app.py       # 复用已运行的，或由我们启动
-├── python -m app.ingest     # 入库 worker（只读 wechrss DB）
-├── python -m app.server     # 本地 HTTP 服务
-└── natapp.exe               # 内网穿透客户端，stdout 被 supervisor 读取
+├── python -m app.sync        # 微信抓取 → info.db（内化，不再有 wechrss 进程）
+├── python -m app.hdusite.cli # 官网抓取
+├── python -m app.server      # 本地 HTTP 服务
+└── natapp.exe                # 内网穿透客户端，stdout 被 supervisor 读取
 ```
 
 为什么不把 uvicorn 放在同一个进程：
@@ -43,7 +43,6 @@ from app.natapp_parser import (
 )
 from app.publisher import PublishError, Publisher
 from app.state import State, save_state
-from app.wechrss_manager import WechrssManager
 
 CHINA_TZ = timezone(timedelta(hours=8))
 logger = logging.getLogger("infohelper.supervisor")
@@ -142,15 +141,10 @@ class Supervisor:
         self.server_monitor: asyncio.Task | None = None
         self.publish_task: asyncio.Task | None = None
 
-        self.wechrss = WechrssManager(config.wechrss, config.paths.log_dir)
-        self.wechrss_monitor: asyncio.Task | None = None
+        self.wechrss = None  # 兼容旧属性名；内化后不再有 wechrss 进程
         self.ingest_proc: asyncio.subprocess.Process | None = None
         self.ingest_log: BinaryIO | None = None
         self.ingest_monitor: asyncio.Task | None = None
-
-        self.enrich_proc: asyncio.subprocess.Process | None = None
-        self.enrich_log: BinaryIO | None = None
-        self.enrich_monitor: asyncio.Task | None = None
 
         # 学校官网渠道的抓取 worker
         self.site_proc: asyncio.subprocess.Process | None = None
@@ -169,19 +163,9 @@ class Supervisor:
 
     async def run(self) -> None:
         try:
-            await self._start_wechrss()
-            self.wechrss_monitor = asyncio.create_task(
-                self._monitor_wechrss(), name="wechrss-monitor"
-            )
-
             await self._start_ingest()
             self.ingest_monitor = asyncio.create_task(
                 self._monitor_ingest(), name="ingest-monitor"
-            )
-
-            await self._start_enrich()
-            self.enrich_monitor = asyncio.create_task(
-                self._monitor_enrich(), name="enrich-monitor"
             )
 
             await self._start_site()
@@ -201,25 +185,6 @@ class Supervisor:
         finally:
             await self._stop_children()
 
-    async def _start_wechrss(self) -> None:
-        ok = await self.wechrss.ensure_running()
-        if not ok:
-            logger.warning("wechrss 未就绪；入库 worker 会重试")
-
-    async def _monitor_wechrss(self) -> None:
-        while not self.shutdown_event.is_set():
-            try:
-                await asyncio.wait_for(self.shutdown_event.wait(), timeout=30)
-                return
-            except asyncio.TimeoutError:
-                pass
-
-            if await self.wechrss.health() is not None:
-                continue
-
-            logger.warning("wechrss 健康检查失败，尝试恢复")
-            await self.wechrss.ensure_running()
-
     async def _start_ingest(self) -> None:
         log_dir = self.config.paths.log_dir
         log_dir.mkdir(parents=True, exist_ok=True)
@@ -227,16 +192,16 @@ class Supervisor:
         if self.ingest_log is not None:
             self.ingest_log.close()
 
-        self.ingest_log = open(log_dir / "ingest.log", "ab", buffering=0)
+        self.ingest_log = open(log_dir / "sync.log", "ab", buffering=0)
         cmd = [
             sys.executable,
             "-m",
-            "app.ingest",
+            "app.sync",
             "--loop",
             "--config",
             str(self.config_path),
         ]
-        logger.info("启动入库 worker：%s", " ".join(cmd))
+        logger.info("启动微信同步 worker：%s", " ".join(cmd))
 
         try:
             self.ingest_proc = await asyncio.create_subprocess_exec(
@@ -265,56 +230,6 @@ class Supervisor:
                 return
 
             await self._start_ingest()
-
-    async def _start_enrich(self) -> None:
-        if self.config.wechrss.summary_interval_seconds <= 0:
-            logger.info("摘要后台补全已关闭（summary_interval_seconds<=0）")
-            return
-
-        log_dir = self.config.paths.log_dir
-        log_dir.mkdir(parents=True, exist_ok=True)
-
-        if self.enrich_log is not None:
-            self.enrich_log.close()
-
-        self.enrich_log = open(log_dir / "enrich.log", "ab", buffering=0)
-        cmd = [
-            sys.executable,
-            "-m",
-            "app.enrich",
-            "--daemon",
-            "--config",
-            str(self.config_path),
-        ]
-        logger.info("启动摘要补全 worker：%s", " ".join(cmd))
-
-        try:
-            self.enrich_proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                cwd=str(PROJECT_ROOT),
-                stdout=self.enrich_log,
-                stderr=asyncio.subprocess.STDOUT,
-            )
-        except (FileNotFoundError, OSError) as exc:
-            logger.error("无法启动摘要补全 worker：%s", exc)
-            self.enrich_proc = None
-
-    async def _monitor_enrich(self) -> None:
-        while not self.shutdown_event.is_set():
-            proc = self.enrich_proc
-            if proc is None:
-                return
-
-            code = await proc.wait()
-            if self.shutdown_event.is_set():
-                return
-
-            logger.error("摘要补全 worker 退出（code=%s），5 秒后重启", code)
-            await asyncio.sleep(5)
-            if self.shutdown_event.is_set():
-                return
-
-            await self._start_enrich()
 
     async def _start_site(self) -> None:
         """启动学校官网抓取 worker。
@@ -640,9 +555,7 @@ class Supervisor:
 
         for task in (
             self.server_monitor,
-            self.wechrss_monitor,
             self.ingest_monitor,
-            self.enrich_monitor,
             self.site_monitor,
         ):
             if task is not None and not task.done():
@@ -651,8 +564,7 @@ class Supervisor:
         for name, proc in (
             ("natapp", self.natapp_proc),
             ("server", self.server_proc),
-            ("ingest", self.ingest_proc),
-            ("enrich", self.enrich_proc),
+            ("sync", self.ingest_proc),
             ("hdusite", self.site_proc),
         ):
             if proc is None or proc.returncode is not None:
@@ -669,12 +581,6 @@ class Supervisor:
             self.ingest_log.close()
             self.ingest_log = None
 
-        if self.enrich_log is not None:
-            self.enrich_log.close()
-            self.enrich_log = None
-
         if self.site_log is not None:
             self.site_log.close()
             self.site_log = None
-
-        await self.wechrss.stop()

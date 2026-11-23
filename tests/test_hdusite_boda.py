@@ -8,6 +8,8 @@
 - `list999.htm` 返回 200 但空
 - 文章 URL 里的日期编码
 - 纯附件文章的摘要
+- 摘要 80 字上限、空白先压平、截断不补省略号
+- 封面：没有合格正文图时返回 None
 """
 
 from __future__ import annotations
@@ -15,6 +17,12 @@ from __future__ import annotations
 import pytest
 
 from app.hdusite import boda
+
+# 封面提取 `_first_image` 在 `app/hdusite/ingest.py` 里（本任务只改 boda.py
+# 和本文件，不动 ingest.py）。`tests/test_hdusite_ingest.py` 目前**没有**
+# 任何封面测试，所以那几条规则（只认 `/_upload/article/`、挡二维码、
+# 正文无字不给封面）的边界补在这里。
+from app.hdusite.ingest import _first_image
 
 
 # ---------------------------------------------------------------- text_of
@@ -244,32 +252,151 @@ def test_extract_article_nested_same_name_tags():
 
 # ---------------------------------------------------------------- make_summary
 
+def test_make_summary_default_limit_is_80():
+    """默认 80 字，不是原来的 160。"""
+    assert boda.make_summary("字" * 300) == "字" * 80
+
+
+def test_make_summary_never_exceeds_80():
+    for n in (80, 81, 160, 161, 500):
+        s = boda.make_summary("字" * n)
+        assert s is not None
+        assert len(s) <= 80
+
+
+def test_make_summary_boundary_keeps_exactly_80():
+    """正好 80 字原样返回；81 字截到 80。"""
+    assert boda.make_summary("字" * 80) == "字" * 80
+    assert boda.make_summary("字" * 81) == "字" * 80
+
+
+def test_make_summary_truncates_without_ellipsis():
+    """截断处**不补** `…` —— 客户端自己处理，服务端补了会变成 "……"。"""
+    s = boda.make_summary("字" * 300, limit=10)
+    assert s == "字" * 10
+    assert "…" not in s
+
+
+def test_make_summary_compresses_whitespace():
+    """连续空白/换行/制表/全角空格 → 单个空格。"""
+    text = "第一段\n\n第二段\t\t第三段   第四段\u3000\u3000第五段"
+    assert boda.make_summary(text) == "第一段 第二段 第三段 第四段 第五段"
+
+
+def test_make_summary_compresses_before_truncating():
+    """空白先压平，80 字预算不被空白吃掉。
+
+    `"字 " * 100` 压缩后是 199 字，截 80 再 rstrip ——
+    末尾不能留空格，也不能出现连续空格。
+    """
+    s = boda.make_summary("字 " * 100)
+    assert s is not None
+    assert len(s) <= 80
+    assert s == s.strip()
+    assert "  " not in s
+
+
 def test_make_summary_short_text_unchanged():
     assert boda.make_summary("短文本") == "短文本"
 
 
-def test_make_summary_truncates_with_ellipsis():
-    s = boda.make_summary("字" * 300, limit=10)
-    assert s == "字" * 10 + "…"
-
-
 def test_make_summary_returns_none_for_blank():
+    """空/纯空白的现有契约是 None（不是空字符串）。"""
     assert boda.make_summary("   ") is None
+    assert boda.make_summary("\n\t \u3000") is None
     assert boda.make_summary(None) is None
 
 
 def test_make_summary_returns_none_for_attachment_only():
-    """纯附件文章不该把文件名当摘要。"""
+    """纯附件文章不该把文件名当摘要。
+
+    这是现有契约，80 字上限不影响它（附件名远短于 80 字）；
+    调用方会用 `attachment_names` 拼一句话兜底。
+    """
     text = "实施细则.xlsx 课程大纲.pdf"
     assert boda.make_summary(text) is None
+    # 稍长一点的附件名（仍 < 80 字）同样不给摘要
+    longer = "关于做好2026年转专业工作的通知（修订版）.pdf"
+    assert len(longer) < 80
+    assert boda.make_summary(longer) is None
 
 
 def test_make_summary_keeps_text_with_attachment_mention():
-    """有正文、只是提到附件的，要正常保留。"""
+    """有正文、只是提到附件的，要正常保留（只是被截到 80）。"""
     text = "请下载附件。" * 30 + "附件一.xlsx"
     s = boda.make_summary(text)
     assert s is not None
-    assert len(s) > 80
+    assert len(s) <= 80
+    assert s.startswith("请下载附件。")
+
+
+# ---------------------------------------------------------------- 封面（_first_image）
+
+# `_first_image` 的规则（见 ingest.py）：
+#   1. 只认路径含 `/_upload/article/` 的图
+#   2. 文件名命中二维码黑名单的不要
+#   3. 正文没字就一张都不给
+#   4. 没有合格图 → None（列表退回无封面样式）
+
+COVER = '<img src="/_upload/article/images/aa/bb/cover.jpg">'
+
+
+def test_first_image_returns_none_without_image():
+    """无正文图 → None。实测约 88% 的文章没有配图。"""
+    html = "<div class='wp_articlecontent'><p>只有文字的正文</p></div>"
+    assert (
+        _first_image(html, "https://x.edu.cn/2026/1119/c1a1/page.htm", has_text=True)
+        is None
+    )
+
+
+def test_first_image_returns_none_for_textless_article():
+    """正文没字 → 里面任何图都不是配图（多半是页尾推广）。"""
+    html = "<div class='wp_articlecontent'>" + COVER + "</div>"
+    assert _first_image(html, "https://x.edu.cn/", has_text=False) is None
+
+
+def test_first_image_ignores_template_assets():
+    """模板 logo / 附件图标 / 统计像素都不算正文图。"""
+    html = (
+        '<img src="/_upload/tpl/01/logo.png">'
+        '<img src="/_ueditor/themes/default/images/icon_xls.gif">'
+        '<img src="/_visitcount?siteId=1">' + COVER
+    )
+    assert _first_image(html, "https://x.edu.cn/", has_text=True) == (
+        "https://x.edu.cn/_upload/article/images/aa/bb/cover.jpg"
+    )
+
+
+def test_first_image_resolves_relative_src():
+    assert _first_image(COVER, "https://x.edu.cn/2026/1119/c1a1/page.htm", has_text=True) == (
+        "https://x.edu.cn/_upload/article/images/aa/bb/cover.jpg"
+    )
+
+
+def test_first_image_skips_qrcode():
+    """正文里唯一一张 article 图是公众号二维码 → 宁可不给封面。"""
+    html = '<img src="/_upload/article/images/aa/qrcode_01.jpg">'
+    assert _first_image(html, "https://x.edu.cn/", has_text=True) is None
+
+
+def test_first_image_skips_blocklisted_then_takes_next():
+    """二维码被跳过，但后面还有真配图时取下一张。"""
+    html = (
+        '<img src="/_upload/article/images/aa/erweima.png">'
+        '<img src="/_upload/article/images/aa/real.jpg">'
+    )
+    assert _first_image(html, "https://x.edu.cn/", has_text=True) == (
+        "https://x.edu.cn/_upload/article/images/aa/real.jpg"
+    )
+
+
+def test_first_image_keeps_gif():
+    """正文里的 gif（考场分布图）是有效配图，不能按扩展名排除。"""
+    html = '<img src="/_upload/article/images/aa/seat.gif">'
+    assert _first_image(html, "https://x.edu.cn/", has_text=True) == (
+        "https://x.edu.cn/_upload/article/images/aa/seat.gif"
+    )
 
 
 # ---------------------------------------------------------------- is_attachment_only

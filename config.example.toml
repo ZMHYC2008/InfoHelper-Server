@@ -8,7 +8,7 @@ port = 8000
 
 [natapp]
 # natapp.exe 的完整路径
-exe = "E:\\my_project\\InfoHelper\\external\\natapp\\natapp.exe"
+exe = "E:\\my_project\\InfoHelper\\local-server\\external\\natapp\\natapp.exe"
 # 隧道 authtoken，只在本地保存
 authtoken = "REPLACE_ME"
 # 启动时加 -log=stdout，由 supervisor 读取
@@ -27,10 +27,10 @@ access_token = "REPLACE_ME"
 
 [wechrss]
 # wechrss 根目录和它自己的 Python（桥接脚本要用它的 venv）
-root = "E:\\my_project\\InfoHelper\\external\\wechrss"
-python = "E:\\my_project\\InfoHelper\\external\\wechrss\\.venv\\Scripts\\python.exe"
-db = "E:\\my_project\\InfoHelper\\external\\wechrss\\data\\wechat_mp.db"
-credentials = "E:\\my_project\\InfoHelper\\external\\wechrss\\data\\credentials.json"
+root = "E:\\my_project\\InfoHelper\\local-server\\external\\wechrss"
+python = "E:\\my_project\\InfoHelper\\local-server\\external\\wechrss\\.venv\\Scripts\\python.exe"
+db = "E:\\my_project\\InfoHelper\\local-server\\external\\wechrss\\data\\wechat_mp.db"
+credentials = "data\\credentials.json"
 
 # wechrss Web 服务监听地址（只在本机）
 host = "127.0.0.1"
@@ -42,6 +42,12 @@ manage = true
 
 # integration API token；supervisor 启动 wechrss 时通过环境变量注入
 integration_token = "REPLACE_ME"
+
+# 插件宿主入口（相对 [wechrss].root）；回滚时可改回 web_app.py
+plugin_entry = "plugin_host.py"
+
+# WeRead 请求最小间隔（秒）；下限 2 秒（防封号），控制台可调
+request_interval_seconds = 2.0
 
 # 我们的入库轮询间隔（秒）
 ingest_interval_seconds = 30
@@ -89,7 +95,7 @@ log_retention_days = 30
 # 个人静态网站：启用后 natapp 根路径 / 直接返回这个 HTML
 # 不启用时根路径返回一个最小 JSON
 enabled = false
-index = "E:\\my_project\\InfoHelper\\website\\index.html"
+index = "E:\\my_project\\InfoHelper\\local-server\\website\\index.html"
 
 [paths]
 data_dir = "data"

@@ -365,27 +365,56 @@ def _slice_container(html: str, marker: str) -> str | None:
         pos = mm.end()
 
 
-def make_summary(text: str, limit: int = 160) -> str | None:
+# 摘要目标长度（**字符数**，不是字节）。调这个值前先看下面的实测对比。
+SUMMARY_LIMIT = 80
+
+
+def make_summary(text: str, limit: int = SUMMARY_LIMIT) -> str | None:
     """从正文截摘要。
 
     官网列表页**没有摘要**（只有标题 + 日期），
     而微信渠道有 `mpInfo.content`。为了让两个渠道的列表页长得一样，
-    这里在入库时抓一次正文，截前 160 字存进 `summary`。
+    这里在入库时抓一次正文，截前 [SUMMARY_LIMIT]（80）字存进 `summary`。
 
-    实测正文平均 200~1300 字，所以 160 字足以让人判断"要不要点开"。
+    ## 为什么是 80 字
 
-    **纯附件文章返回 None**：这类文章正文只有文件名
+    和微信渠道对齐同一个量级（现有库实测）：
+
+    - 微信：P50=39、P90=60、平均 40.5 字
+    - 官网：原来截 160 字，P50=161，明显比微信长一截
+
+    80 字大约是微信 P90 的 1.3 倍，仍能覆盖"什么时候、什么事、谁参加"
+    这类通知的关键信息，又不会让官网列表显得比微信臃肿。
+
+    ## 空白先压平
+
+    正文可能来自非 [text_of] 的路径（比如测试直接喂字符串），
+    所以这里自己再压一次：连续空白/换行/全角空格 → 单个空格。
+    **必须在截断之前压**，否则 80 字的预算会被空白吃掉。
+
+    ## 截断处不补省略号
+
+    客户端（APP）对超长摘要自己会处理省略号；服务端补了会和客户端叠加成
+    "……"。所以这里只保证 `len(result) <= limit`，不做任何装饰。
+
+    ## 纯附件文章返回 None
+
+    这类文章正文只有文件名
     （"xxx实施细则.xlsx A2700280-程序设计基础.pdf"），
-    把它当摘要显示会让列表看起来像坏掉了。宁可空着。
+    把它当摘要显示会让列表看起来像坏掉了。宁可空着 ——
+    调用方（`ingest._fetch_body`）会用 [attachment_names] 拼一句话兜底。
+    附件名通常远短于 80 字，所以这个上限对它们没有影响。
     """
-    t = (text or "").strip()
+    # 先压空白再判断长度：`[\s\u3000]+` 含换行、制表、全角空格
+    t = WS_RE.sub(" ", text or "").strip()
     if not t:
         return None
     if is_attachment_only(t):
         return None
     if len(t) <= limit:
         return t
-    return t[:limit].rstrip() + "…"
+    # rstrip：避免正好切在空格上，结果末尾带一个空格
+    return t[:limit].rstrip()
 
 
 def attachment_names(attachments: list[str]) -> str:

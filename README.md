@@ -34,19 +34,25 @@
   - 本机统计/封禁 CLI `tools/request_stats.py`
 - 阶段 5（2026-11-22）：学校官网渠道 + 跨来源聚合
   - `channel="site"`：杭电官网（博达 CMS）统一适配，`account` = 部门
-  - 增量抓取（连续 5 条已存在即停），入库时抓正文、截摘要、取封面
-  - `GET /v1/feed`：跨来源聚合，`(published_at, article_id)` 复合游标
-  - `GET /v1/posts` / `/v1/posts/{id}`：动态流 + 正文全文
+  - 增量抓取（连续 5 条已存在即停），入库时抓正文、截摘要（80 字）、取封面
+  - `GET /v1/feed`：跨来源聚合，`(published_at, article_key)` 复合游标
+  - `GET /v1/posts` / `/v1/posts/{article_key}`：动态流（列表不含正文）
   - `GET /v1/sources`：3 个校级部门 + 19 个学院
   - 方向纠正：AI 概括/分类/记忆移到客户端（用户自己的 key），
     服务端不再存 deadline / 不产生 annotation
+- 阶段 6（2026-11-23）：微信抓取内化
+  - 删除 wechrss 进程 / `wechat_mp.db` / ingest / enrich
+  - `app/wechat/` 直接调微信读书接口；`app/sync.py` 写 `info.db`
+  - 身份统一：`article_key` 替代自增 id；对外字段只有 `id` + `source`
+  - 文章只发 `new`，抓到不更新；摘要/封面改为控制台手动补全
 - 收尾状态
   - 核心功能完成；Windows 自启、自动备份按你的要求不做
   - 安卓 KMP 见 `E:\my_project\InfoHelper\AndroidAPP`
 - 个人网站：natapp 根路径 `/` 直接展示 `config.toml [site].index` 指向的 HTML
-  （当前是 `E:\my_project\InfoHelper\website\index.html`）
+  （当前是 `E:\my_project\InfoHelper\local-server\website\index.html`）
 
-浏览器端（wechrss 管理页面）和本地服务共用同一个 SQLite；添加/改名/改间隔/禁用会在下一次 ingest（≤30 秒）同步。浏览器端删除公众号后，本地把账号标记为失活（`/v1` 返回 404），历史文章保留；重新添加同一个 `book_id` 会自动恢复。
+账号状态：微信侧登录失效/风控会写进 `app_meta.account_issue`；
+重新登录用 `python -m app.sync --login`（二维码存 `data/login-qr.png`）。
 
 ## 接口
 
@@ -104,7 +110,7 @@ curl "http://127.0.0.1/v1/feed?account=jwc,hq&cursor=<next_cursor>" -H "X-API-Ke
 
 ```powershell
 curl "http://127.0.0.1/v1/posts?limit=20" -H "X-API-Key: <key>"
-curl "http://127.0.0.1/v1/posts/article:123" -H "X-API-Key: <key>"
+curl "http://127.0.0.1/v1/posts/wechat:MP_WXS_123:MP_WXS_123_xxx" -H "X-API-Key: <key>"
 ```
 
 - 列表带结构化 `sender`（`key/name/channel/kind/avatar_seed`，`kind` = `公众号|部门|AI`）；
@@ -120,29 +126,28 @@ curl "http://127.0.0.1/v1/sources?channel=site" -H "X-API-Key: <key>"
 返回 3 个校级部门（默认订阅）、19 个学院（用户选一个）和每个来源的文章数。
 学院名拼错时 `400 unknown_college`。
 
-## wechrss 管理（仅本机）
+## 微信登录与同步（仅本机）
 
-账号删除、触发同步、改配置属于运维操作，**不通过 `/v1` 暴露**，只在本机用 CLI。
-完整命令说明见 [docs/admin-cli.md](docs/admin-cli.md)。
+账号删除、触发同步、改配置属于运维操作，**不通过 `/v1` 暴露**，只在本机用 CLI；
+以后收进浏览器控制台。
 
 ```powershell
-.\.venv\Scripts\python tools\wechrss_admin.py status
-.\.venv\Scripts\python tools\wechrss_admin.py list
-.\.venv\Scripts\python tools\wechrss_admin.py show MP_WXS_123
-.\.venv\Scripts\python tools\wechrss_admin.py sync MP_WXS_123
-.\.venv\Scripts\python tools\wechrss_admin.py update MP_WXS_123 --name 新名字
-.\.venv\Scripts\python tools\wechrss_admin.py update MP_WXS_123 --interval 120 --disable
-.\.venv\Scripts\python tools\wechrss_admin.py delete MP_WXS_123 --confirm MP_WXS_123
+# 扫码登录（二维码存 data/login-qr.png）
+.\.venv\Scripts\python -m app.sync --login
+
+# 同步所有微信账号（或只同步一个）
+.\.venv\Scripts\python -m app.sync --once
+.\.venv\Scripts\python -m app.sync --once --book MP_WXS_3073501248
+
+# 持续轮询（supervisor 会自动启动）
+.\.venv\Scripts\python -m app.sync --loop
 ```
 
-CLI 直接读 `config.toml [wechrss].integration_token`，只连 `127.0.0.1`。
-`delete` 只删 wechrss 里的订阅；下一次 ingest 会把本地账号标记为失活（`/v1` 返回 404），
-历史文章/feed 保留；重新添加同一个 `book_id` 会自动恢复。
-
-摘要/URL 补全优先调用 wechrss 的
-`POST /api/integration/articles/meta`（每次最多 5 个 review_id，共享 WeRead 限速）；
-如果 wechrss 版本没有这个端点，`app/enrich.py` 会自动回退到 `wechrss_bridge.py`。
-登录失效/风控时 meta API 返回 409，enrich 会暂停 30 分钟，不会连续重试。
+- 只读 `data/credentials.json`（0600），不碰 wechrss 的库。
+- 文章只发 `new`；重复抓到的直接跳过。
+- 登录失效返回 `auth_expired`，风控返回 `risk_control`，都写 `app_meta.account_issue`；
+  风控不会自动重试、不会换号。
+- 摘要/封面缺失不自动补；控制台将提供单条「补全」按钮。
 
 ## 学校官网渠道（channel=site）
 
@@ -244,33 +249,34 @@ index = "E:\\my_project\\InfoHelper\\website\\index.html"
 - [协作契约](docs/CONTRACT.md) —— 决策档位、工作节奏、技术底线
 - [安卓 KMP 终端指南](docs/android-kmp-terminal-guide.md) —— 技术方案、接口契约、实现建议
 - [安卓 KMP 注意事项](docs/android-kmp-notes.md) —— 零散坑位
-- [本机管理 CLI](docs/admin-cli.md) —— wechrss 账号管理、请求统计、IP 封禁
+- [本机管理 CLI](docs/admin-cli.md) —— 请求统计、IP 封禁（微信账号管理已内化）
 
 ## 目录结构
 
 ```text
 local-server/
 ├── app/
-│   ├── config.py         # TOML 配置加载与校验（含 [hdusite]）
+│   ├── config.py         # TOML 配置加载与校验
 │   ├── state.py          # service_id / 上次发布记录
 │   ├── crypto.py         # AES-256-GCM 加密信封
 │   ├── natapp_parser.py  # natapp 状态行解析（GBK、引号、URL 规范化）
 │   ├── publisher.py      # 本地文件 / Gitee 发布
-│   ├── db.py             # 本地 SQLite schema、合并逻辑、查询辅助
-│   ├── wechrss_reader.py # 只读 wechrss SQLite
-│   ├── wechrss_client.py # 调用 wechrss integration API
-│   ├── wechrss_bridge.py # 用 wechrss venv 调 /review/single
-│   ├── wechrss_manager.py# 启动/复用/停止 wechrss
-│   ├── ingest.py         # wechrss → 本地库
-│   ├── enrich.py         # URL/摘要补全 worker
-│   ├── feed.py           # 跨来源聚合查询（/v1/feed）
-│   ├── posts.py          # 动态流（/v1/posts），结构化 sender
-│   ├── article_body.py   # article.body 列（正文全文）
+│   ├── db.py             # SQLite schema（account_key / article_key 业务键）
+│   ├── wechat/           # 微信读书协议层（从 wechrss 内化）
+│   │   ├── client.py     # /mp/chapters、/review/single、URL 归一化
+│   │   ├── auth.py       # 扫码登录、续期、credentials.json
+│   │   ├── identity.py   # 链接 → 公众号 ID（无 Playwright）
+│   │   ├── limiter.py    # PolicyLimiter（可调控速，默认 2s）
+│   │   ├── models.py     # Article / WeReadCredentials / 常量
+│   │   └── errors.py
+│   ├── sync.py           # 微信抓取 → info.db（--login / --once / --loop）
 │   ├── hdusite/          # 学校官网渠道
-│   │   ├── boda.py       # 博达页面适配（列表/正文/日期/附件）
+│   │   ├── boda.py       # 博达页面适配（列表/正文/日期/附件/摘要）
 │   │   ├── ingest.py     # 抓取入库、增量策略
 │   │   ├── sources.py    # 部门与栏目注册表
 │   │   └── cli.py        # --once / --loop / --list-sources / --register
+│   ├── feed.py           # 跨来源聚合查询（/v1/feed）
+│   ├── posts.py          # 动态流（/v1/posts），id + source
 │   ├── api.py            # /v1 接口与错误处理
 │   ├── security.py       # 请求日志、限流、封禁
 │   ├── health.py         # FastAPI 应用、/healthz
@@ -283,12 +289,11 @@ local-server/
 │   ├── build_endpoint.py # 生成加密的 endpoint 文件
 │   ├── seal.py           # 加密任意 JSON
 │   ├── unseal.py         # 解密/检查公告栏文件
-│   ├── wechrss_admin.py  # 本机 wechrss 账号管理 CLI
 │   ├── request_stats.py  # 本机请求统计/封禁 CLI
-│   └── check_*/e2e_*     # 过程脚本（会过期，见 PROJECT-STATE 第 8 节）
-├── tests/                # pytest（222 个）
+│   └── check_*/e2e_*     # 过程脚本（会过期）
+├── tests/                # pytest（201 个，持续增加）
 ├── docs/
-├── data/                 # 运行时生成，不提交
+├── data/                 # 运行时（info.db / credentials.json / login-qr.png）
 ├── dist/                 # 生成的加密公告栏文件，不提交
 ├── config.toml           # 本地密钥，不提交
 ├── config.example.toml
@@ -396,7 +401,7 @@ access_token = "你的 Gitee token"
 .\.venv\Scripts\python -m pytest
 ```
 
-当前 222 个测试全部通过（2026-11-23）。
+当前 201 个测试全部通过（2026-11-23 内化后；新增 `test_sync` / `test_wechat` 后会更多）。
 
 ## 日志
 

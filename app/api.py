@@ -6,15 +6,16 @@
 - `GET  /v1/articles`         增量拉取：`cursor` 之后的事件（单来源）
 - `GET  /v1/articles/latest`  首次订阅：最新 N 篇文章 + 当前游标（单来源）
 - `GET  /v1/feed`             **跨来源**聚合信息流（微信 + 官网）
-- `GET  /v1/sources`          官网渠道的来源清单（供客户端选学院）
+- `GET  /v1/posts`            动态流（主界面）
+- `GET  /v1/posts/{key}`      单条动态（不含正文，正文由客户端抓）
+- `GET  /v1/sources`          可订阅单位清单
 
 设计原则：
-- 读接口只访问本地 SQLite，不碰 wechrss；wechrss 挂了也能查已经入库的数据。
-- 写接口（注册公众号）才转发给 wechrss integration API。
-- 错误统一成 `{"ok": false, "error": {"code": ..., "message": ...}}`，
-  客户端只要看 `code`，不用解析自然语言。
-- 游标是 `feed.seq`；没有事件时游标不前进，避免客户端跳过数据。
-  （例外：`/v1/feed` 用 `(published_at, article_id)` 复合游标，见 `app.feed`）
+- 读接口只访问本地 SQLite，不碰外部服务；写接口（注册公众号）才转发。
+- 错误统一成 `{"ok": false, "error": {"code": ..., "message": ...}}`。
+- 身份：`account_key`（稳定业务键）+ `article_key`
+  （`<channel>:<account_key>:<dedupe_key>`），没有自增 id。
+- 游标：单来源是 `feed.seq`；聚合/动态流是 `(published_at, article_key)`。
 """
 
 from __future__ import annotations
@@ -34,6 +35,7 @@ from app.db import (
     connect,
     find_account,
     find_accounts_by_name,
+    get_article,
     max_feed_seq,
     now_iso,
     select_feed_events,
@@ -47,7 +49,9 @@ from app.feed import (
     parse_cursor,
     select_feed,
 )
-from app.wechrss_client import WechrssIntegration, WechrssIntegrationError
+from app.wechat.client import normalize_book_id
+from app.wechat.errors import FetcherError
+from app.wechat.identity import ArticleIdentityError, resolve_article_identity
 
 logger = logging.getLogger("infohelper.api")
 
@@ -84,7 +88,6 @@ def install_error_handlers(app: FastAPI) -> None:
     async def _validation_error(
         request: Request, exc: RequestValidationError
     ) -> JSONResponse:
-        # Pydantic 的报错很长，只取第一条，够客户端定位参数即可
         errors = exc.errors()
         first = errors[0] if errors else {}
         location = ".".join(str(part) for part in first.get("loc", ()))
@@ -95,16 +98,12 @@ def install_error_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(sqlite3.Error)
     async def _db_error(request: Request, exc: sqlite3.Error) -> JSONResponse:
-        # 数据库忙/被锁/还没建表：不是客户端的错，让它稍后重试
         logger.exception("数据库错误：%s", exc)
         return error_response(503, "not_ready", "本地数据库暂时不可用，请稍后重试")
 
 
 def require_api_key(config: AppConfig) -> Callable[..., None]:
-    """生成一个 FastAPI 依赖：校验 `X-API-Key`。
-
-    用 `compare_digest` 而不是 `==`，避免通过响应时间猜 key。
-    """
+    """生成一个 FastAPI 依赖：校验 `X-API-Key`（常量时间比较）。"""
 
     def dependency(x_api_key: str | None = Header(default=None, alias="X-API-Key")):
         if not x_api_key or not hmac.compare_digest(
@@ -116,11 +115,7 @@ def require_api_key(config: AppConfig) -> Callable[..., None]:
 
 
 class AccountCreateRequest(BaseModel):
-    """`POST /v1/accounts` 的请求体。
-
-    link 和 book_id 至少给一个；两个都给时 wechrss 优先用 link。
-    name 可选：不给时 wechrss 会从链接解析出的公众号名里取。
-    """
+    """`POST /v1/accounts` 的请求体：link 和 book_id 至少给一个。"""
 
     channel: str = "wechat"
     link: str | None = None
@@ -153,11 +148,7 @@ def _resolve_account(
 ) -> sqlite3.Row:
     """把客户端传的 `account` 解析成一行 account。
 
-    允许两种写法：
-    - `account_key`（wechrss 的 book_id，如 `MP_WXS_123`）——稳定，推荐；
-    - 公众号展示名——方便人手动调用，但可能重名。
-
-    未注册返回 404；重名返回 409，让客户端改用 account_key。
+    允许 `account_key`（稳定，推荐）或展示名（可能重名）。
     """
 
     account = (account or "").strip()
@@ -170,8 +161,7 @@ def _resolve_account(
             raise ApiError(
                 404,
                 "account_not_registered",
-                f"公众号「{account}」已从 wechrss 删除；"
-                "请重新添加（浏览器端或 POST /v1/accounts）",
+                f"公众号「{account}」已删除；请重新添加（浏览器端或 POST /v1/accounts）",
             )
         return row
 
@@ -201,15 +191,12 @@ def _account_payload(row: sqlite3.Row) -> dict[str, Any]:
 
 
 def _item_payload(row: sqlite3.Row) -> dict[str, Any]:
-    """一条事件 + 它对应的文章元数据。
-
-    不返回正文、作者、阅读数/点赞数：终端只需要元数据和链接。
-    """
+    """一条事件 + 它对应的文章元数据。"""
 
     return {
         "seq": int(row["seq"]),
         "kind": row["kind"],
-        "article_id": int(row["article_id"]),
+        "article_key": row["article_key"],
         "review_id": row["dedupe_key"],
         "url": row["url"],
         "url_status": row["url_status"],
@@ -219,30 +206,20 @@ def _item_payload(row: sqlite3.Row) -> dict[str, Any]:
         "cover_url": row["cover_url"],
         "published_at": row["published_at"],
         "first_seen_at": row["first_seen_at"],
-        "updated_at": row["updated_at"],
         "ingested_at": row["ingested_at"],
     }
 
 
 def _latest_ingested_at(rows: list[sqlite3.Row]) -> str | None:
-    """本次返回里最新的入库时间；ISO 8601 字符串可以直接比较。"""
-
     if not rows:
         return None
     return max(str(row["ingested_at"]) for row in rows)
 
 
 def _feed_item_payload(row: sqlite3.Row) -> dict[str, Any]:
-    """`/v1/feed` 的一条。
-
-    和 `_item_payload` 的区别：
-    - 没有 `seq` / `kind`（聚合视图不分事件，只给文章）
-    - 多了 `channel` / `account_key` / `account_name`（客户端要显示来源）
-    - 多了 `cursor`（下一页要用）
-    """
     sort_key = row["sort_key"]
     return {
-        "article_id": int(row["article_id"]),
+        "article_key": row["article_key"],
         "channel": row["channel"],
         "account_key": row["account_key"],
         "account_name": row["account_name"],
@@ -251,15 +228,15 @@ def _feed_item_payload(row: sqlite3.Row) -> dict[str, Any]:
         "title": row["title"],
         "summary": row["summary"],
         "cover_url": row["cover_url"],
-        "author": row["author"],
         "published_at": row["published_at"],
         "first_seen_at": row["first_seen_at"],
-        "cursor": make_cursor(sort_key, int(row["article_id"])),
+        "cursor": make_cursor(sort_key, str(row["article_key"])),
     }
 
 
 def _check_college(college: str | None) -> str | None:
-    """校验学院名。传了但不在名单里 → 400，避免客户端以为自己生效了。"""
+    """校验学院名；传了但不在名单里 → 400。"""
+
     if not college:
         return None
     from app.hdusite.sources import COLLEGES
@@ -273,98 +250,50 @@ def _check_college(college: str | None) -> str | None:
     return college
 
 
-def _raise_mapped(exc: WechrssIntegrationError) -> None:
-    """把 wechrss 的错误翻译成终端能理解的状态码。
-
-    - 参数类（400）原样返回，客户端改请求即可；
-    - 链接解析被风控（502 link_resolution_blocked）原样返回，让客户端知道“不是它的问题”；
-    - token/回环限制说明我们服务端配置错了，统一 502 wechrss_auth_error；
-    - 其余 5xx 当作 wechrss 暂不可用，503 让客户端稍后重试。
-    """
-
-    code = exc.code or "wechrss_error"
-
-    if exc.status == 400:
-        raise ApiError(400, code, exc.message) from exc
-
-    if code == "link_resolution_blocked":
-        raise ApiError(502, code, exc.message) from exc
-
-    if exc.status in (401, 403):
-        raise ApiError(502, "wechrss_auth_error", exc.message) from exc
-
-    if exc.status == 413:
-        raise ApiError(400, "bad_request", exc.message) from exc
-
-    if code in {"wechrss_busy", "integration_disabled", "unsupported_wechrss_version"}:
-        raise ApiError(503, code, exc.message) from exc
-
-    if exc.status >= 500:
-        raise ApiError(503, "wechrss_unavailable", exc.message) from exc
-
-    raise ApiError(502, "wechrss_error", exc.message) from exc
-
-
-def build_router(
-    config: AppConfig,
-    integration: WechrssIntegration,
-) -> APIRouter:
+def build_router(config: AppConfig) -> APIRouter:
     router = APIRouter()
     auth = Depends(require_api_key(config))
 
     @router.post("/v1/accounts", dependencies=[auth])
     def create_account(body: AccountCreateRequest) -> dict[str, Any]:
-        """注册公众号：转发给 wechrss，成功后同步到本地 account 表。
+        """注册公众号（内化，不再转发 wechrss）。幂等。
 
-        幂等：已经注册过的号再调用会返回 `status="exists"`，不会报错。
-        wechrss 的 scheduler 会在下一次轮询时开始抓这个号；
-        我们这边的 ingest worker 最迟 30 秒后把文章入库。
+        - 传 `book_id`：规范化为 `MP_WXS_<数字>`；
+        - 传 `link`：解析出公众号 ID（长链零网络，短链抓一次页面）；
+        - 写本地 account，同步 worker 会抓文章。
         """
 
         channel = _check_channel(body.channel)
+        if channel != "wechat":
+            raise ApiError(
+                400,
+                "unsupported_channel",
+                "目前只支持通过此接口注册微信渠道；官网来源由服务端配置",
+            )
         link = _clean(body.link)
         book_id = _clean(body.book_id)
         name = _clean(body.name)
 
         if not link and not book_id:
-            raise ApiError(
-                400,
-                "bad_request",
-                "需要 link 或 book_id 之一",
-            )
+            raise ApiError(400, "bad_request", "需要 link 或 book_id 之一")
 
-        try:
-            result = integration.add_account(
-                link=link,
-                book_id=book_id,
-                name=name,
-            )
-        except WechrssIntegrationError as exc:
-            logger.warning(
-                "wechrss 添加公众号失败：status=%s code=%s message=%s",
-                exc.status,
-                exc.code,
-                exc.message,
-            )
-            _raise_mapped(exc)
-
-        account = result.get("account")
-        if not isinstance(account, dict):
-            raise ApiError(
-                502, "wechrss_bad_response", "wechrss 返回里缺少 account"
-            )
-
-        account_key = str(account.get("book_id") or "").strip()
-        if not account_key:
-            raise ApiError(
-                502, "wechrss_bad_response", "wechrss 返回里缺少 book_id"
-            )
-
-        display_name = str(account.get("name") or account_key).strip() or account_key
+        if book_id:
+            try:
+                account_key = normalize_book_id(book_id)
+            except FetcherError as exc:
+                raise ApiError(400, "invalid_book_id", str(exc)) from exc
+            display_name = name or account_key
+        else:
+            try:
+                identity = resolve_article_identity(link or "")
+            except ArticleIdentityError as exc:
+                raise ApiError(400, "invalid_link", str(exc)) from exc
+            account_key = identity.book_id
+            display_name = name or identity.account_name or account_key
 
         conn = connect(config.paths.db_file)
         try:
-            _, created = upsert_account(
+            created = upsert_account(
                 conn, channel, account_key, display_name, now_iso()
             )
             conn.commit()
@@ -373,18 +302,13 @@ def build_router(
 
         return {
             "ok": True,
-            "status": result.get("status", "exists"),
+            "status": "added" if created else "exists",
             "account": {
                 "channel": channel,
                 "key": account_key,
                 "name": display_name,
             },
-            # 本地是否新建了 account 行；对客户端意义不大，方便调试
             "created_locally": created,
-            # wechrss 的账号状态：风控/登录失效时客户端可以提示用户
-            "account_issue": result.get("account_issue"),
-            "sync": account.get("sync"),
-            "wechrss_version": result.get("wechrss_version"),
         }
 
     @router.get("/v1/articles", dependencies=[auth])
@@ -394,22 +318,16 @@ def build_router(
         cursor: int = Query(0, ge=0, description="上次返回的 next_cursor"),
         limit: int = Query(DEFAULT_LIMIT, ge=1, le=MAX_LIMIT),
     ) -> dict[str, Any]:
-        """增量拉取 `feed.seq > cursor` 的事件，按 seq 升序。
-
-        同一篇文章可能有 `new` 和后续 `updated` 多条事件；
-        客户端按 `article_id` upsert 即可，不需要自己判重。
-        """
+        """增量拉取 `feed.seq > cursor` 的事件，按 seq 升序。"""
 
         channel = _check_channel(channel)
 
         conn = connect(config.paths.db_file)
         try:
             account_row = _resolve_account(conn, channel, account)
-            account_id = int(account_row["id"])
-            latest_seq = max_feed_seq(conn, account_id)
+            key = str(account_row["account_key"])
+            latest_seq = max_feed_seq(conn, channel, key)
 
-            # 游标比当前最大 seq 还大，说明客户端拿的是旧库/别的库的游标。
-            # 直接跳过会静默丢数据，所以要求客户端重新 latest。
             if cursor > latest_seq:
                 raise ApiError(
                     410,
@@ -418,11 +336,9 @@ def build_router(
                     "请重新调用 /v1/articles/latest",
                 )
 
-            # 多取一条判断 has_more，不额外查 count
-            rows = select_feed_events(conn, account_id, cursor, limit + 1)
+            rows = select_feed_events(conn, channel, key, cursor, limit + 1)
             has_more = len(rows) > limit
             rows = rows[:limit]
-
             next_cursor = int(rows[-1]["seq"]) if rows else cursor
 
             return {
@@ -443,25 +359,19 @@ def build_router(
         channel: str = Query("wechat"),
         limit: int = Query(DEFAULT_LIMIT, ge=1, le=MAX_LIMIT),
     ) -> dict[str, Any]:
-        """首次订阅：返回最新 N 篇**不同的文章**，并把游标推到当前最大值。
-
-        注意：这个接口适合“从现在开始订阅”。客户端离线期间新增很多文章时，
-        这里只给最新 N 篇；要完整历史必须从 `cursor=0` 走增量接口补拉。
-        """
+        """首次订阅：返回最新 N 篇不同文章，并把游标推到当前最大值。"""
 
         channel = _check_channel(channel)
 
         conn = connect(config.paths.db_file)
         try:
             account_row = _resolve_account(conn, channel, account)
-            account_id = int(account_row["id"])
-            latest_seq = max_feed_seq(conn, account_id)
+            key = str(account_row["account_key"])
+            latest_seq = max_feed_seq(conn, channel, key)
 
-            # 每篇取最后一次事件；多取一条判断“还有没有更早的文章”
-            rows = select_latest_articles(conn, account_id, limit + 1)
+            rows = select_latest_articles(conn, channel, key, limit + 1)
             has_older = len(rows) > limit
             if has_older:
-                # 内层按 seq 倒序取 N+1 篇，外层升序；多出来的是最旧的一篇
                 rows = rows[1:]
 
             return {
@@ -469,7 +379,6 @@ def build_router(
                 "account": _account_payload(account_row),
                 "count": len(rows),
                 "items": [_item_payload(row) for row in rows],
-                # 即使没有文章，cursor 也是 0；有文章时是当前最大 seq
                 "cursor": latest_seq,
                 "has_older": has_older,
                 "latest_ingested_at": _latest_ingested_at(rows),
@@ -479,37 +388,12 @@ def build_router(
 
     @router.get("/v1/feed", dependencies=[auth])
     def aggregated_feed(
-        channel: str | None = Query(
-            None, description="wechat / site；不传表示全部渠道"
-        ),
-        account: str | None = Query(
-            None, description="逗号分隔的 account_key；不传表示全部来源"
-        ),
-        cursor: str | None = Query(
-            None, description="上一页最后一条的 cursor；不传从最新开始"
-        ),
+        channel: str | None = Query(None, description="wechat / site；不传表示全部"),
+        account: str | None = Query(None, description="逗号分隔的 account_key"),
+        cursor: str | None = Query(None, description="上一页最后一条的 cursor"),
         limit: int = Query(20, ge=1, le=MAX_LIMIT),
     ) -> dict[str, Any]:
-        """跨来源聚合信息流。
-
-        ## 为什么需要它
-
-        `/v1/articles` 是单来源的。官网渠道一个栏目一个 account，
-        用户选了学院后要合并 7 个来源；客户端自己发 7 次请求再排序
-        既慢又容易错。
-
-        ## 游标
-
-        `(published_at, article_id)` 复合游标，见 `app.feed`。
-        非法游标**不报错**，当作从头开始 —— 游标是客户端存的，
-        格式坏了不该给用户看错误页。
-
-        ## 关注筛选
-
-        `channel` 和 `account` 可以叠加。比如：
-        - `channel=site` → 只看官网
-        - `channel=site&account=computer-12269` → 只看计算机学院
-        """
+        """跨来源聚合信息流：`(published_at, article_key)` 复合游标。"""
 
         if channel is not None:
             channel = _check_channel(channel)
@@ -522,7 +406,6 @@ def build_router(
 
         conn = connect(config.paths.db_file)
         try:
-            # 多取一条判断还有没有下一页
             rows = select_feed(
                 conn,
                 channel=channel,
@@ -532,10 +415,7 @@ def build_router(
             )
             has_more = len(rows) > limit
             rows = rows[:limit]
-
-            next_cursor = (
-                _feed_item_payload(rows[-1])["cursor"] if rows else None
-            )
+            next_cursor = _feed_item_payload(rows[-1])["cursor"] if rows else None
 
             return {
                 "ok": True,
@@ -543,40 +423,23 @@ def build_router(
                 "items": [_feed_item_payload(row) for row in rows],
                 "next_cursor": next_cursor,
                 "has_more": has_more,
-                "total": count_feed(
-                    conn, channel=channel, account_keys=account_keys
-                ),
+                "total": count_feed(conn, channel=channel, account_keys=account_keys),
             }
         finally:
             conn.close()
 
     @router.get("/v1/posts", dependencies=[auth])
     def list_posts(
-        channel: str | None = Query(
-            None, description="wechat / site；不传表示全部"
-        ),
+        channel: str | None = Query(None, description="wechat / site；不传表示全部"),
         account: str | None = Query(None, description="逗号分隔的部门/公众号 key"),
         cursor: str | None = Query(None, description="上一页的 next_cursor"),
         limit: int = Query(20, ge=1, le=MAX_LIMIT),
     ) -> dict[str, Any]:
-        """**动态流**：主界面用的接口。
+        """动态流：主界面用的接口。
 
-        ## 服务端不做分类
-
-        分类、概括、记忆全部在**客户端**做（用户自己的 DeepSeek key）。
-        服务端只提供：文章 + 发送人 + 正文。
-
-        理由（用户原话）：
-        「AI 是用户在用，我们只是提供文章来源与告知。」
-
-        ## 和 `/v1/feed` 的区别
-
-        | | /v1/feed | /v1/posts |
-        |---|---|---|
-        | 定位 | 原始事件流（带 seq/kind） | 动态流 |
-        | 发送人 | account_key 裸字段 | 结构化 sender |
-        | 用法 | 增量同步 | 列表展示 |
+        服务端不做分类；`id` 是 `article_key`，稳定。
         """
+
         from app.posts import post_payload, post_stats, select_posts
 
         if channel is not None:
@@ -619,46 +482,18 @@ def build_router(
         finally:
             conn.close()
 
-    @router.get("/v1/posts/{post_id}", dependencies=[auth])
-    def get_post(post_id: str) -> dict[str, Any]:
-        """单条动态（含正文全文）。
+    @router.get("/v1/posts/{post_key}", dependencies=[auth])
+    def get_post(post_key: str) -> dict[str, Any]:
+        """单条动态（不含正文；正文由客户端自己抓）。"""
 
-        列表页不返回 `body`（几 KB 一条），阅读页点开才取。
-
-        客户端拿到全文后自己做 AI 分析 —— 服务端不参与。
-        """
-        from app.article_body import ensure_body_column
         from app.posts import post_payload
-
-        if not post_id.startswith("article:"):
-            raise ApiError(400, "bad_request", "目前只有 article:<id> 形式")
-        try:
-            article_id = int(post_id.split(":", 1)[1])
-        except ValueError:
-            raise ApiError(400, "bad_request", "文章 id 不是数字")
 
         conn = connect(config.paths.db_file)
         try:
-            ensure_body_column(conn)
-            row = conn.execute(
-                """
-                SELECT a.id AS article_id, a.url, a.url_status, a.title,
-                       a.summary, a.cover_url, a.author, a.published_at,
-                       a.first_seen_at, a.body AS body,
-                       ac.channel, ac.account_key, ac.display_name AS account_name,
-                       COALESCE(a.published_at, a.first_seen_at) AS sort_key
-                FROM article a
-                JOIN account ac ON ac.id = a.account_id
-                WHERE a.id = ?
-                """,
-                (article_id,),
-            ).fetchone()
+            row = get_article(conn, post_key)
             if row is None:
                 raise ApiError(404, "not_found", "没有这篇文章")
-
-            payload = post_payload(row)
-            payload["body"] = row["body"]
-            return {"ok": True, "post": payload}
+            return {"ok": True, "post": post_payload(row)}
         finally:
             conn.close()
 
@@ -666,11 +501,8 @@ def build_router(
     def list_sources(
         channel: str = Query("site", description="目前只有 site 有意义"),
     ) -> dict[str, Any]:
-        """可订阅单位清单。
+        """可订阅单位清单：一个部门 = 一个可订阅单位。"""
 
-        对官网渠道，**一个部门 = 一个可订阅单位**，和"一个公众号"同级。
-        客户端用它在订阅界面渲染列表。
-        """
         from app.hdusite.sources import ALL_DEPARTMENTS, COLLEGES
 
         channel = _check_channel(channel)
@@ -699,7 +531,6 @@ def build_router(
                     "ok": True,
                     "channel": channel,
                     "colleges": COLLEGES,
-                    # 校级部门：永远默认订阅，不参与"选学院"
                     "defaults": [d.key for d in ALL_DEPARTMENTS if not d.is_college],
                     "items": items,
                 }

@@ -1,0 +1,396 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="description" content="ZMHYC 的个人主页 —— 热衷于设计与创造的学生">
+<meta property="og:title" content="ZMHYC · 设计与创造">
+<meta property="og:description" content="ZMHYC 的个人主页 —— 热衷于设计与创造的学生">
+<meta property="og:type" content="website">
+<meta name="theme-color" content="#6366f1">
+<title>ZMHYC · 设计与创造</title>
+<style>
+  :root{
+    --bg:#f8f9fb; --bg2:#eef1f7; --card:#ffffff; --text:#1e2433; --muted:#5c6578;
+    --line:#e4e8f0; --accent:#6366f1; --accent2:#14b8a6; --accent3:#f59e0b;
+    --grad:linear-gradient(120deg,#6366f1,#14b8a6);
+    --shadow:0 8px 30px rgba(30,41,59,.08); --radius:18px;
+  }
+  html.dark{
+    --bg:#0d1220; --bg2:#111828; --card:#171f33; --text:#e8ecf5; --muted:#98a3ba;
+    --line:#24304a; --shadow:0 8px 30px rgba(0,0,0,.35);
+  }
+  *{margin:0;padding:0;box-sizing:border-box}
+  html{scroll-behavior:smooth}
+  body{
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+    background:var(--bg); color:var(--text); line-height:1.7;
+    transition:background .35s,color .35s; overflow-x:hidden;
+  }
+  ::selection{background:rgba(99,102,241,.25)}
+
+  /* ---------- 背景装饰 ---------- */
+  .blob{position:fixed;border-radius:50%;filter:blur(90px);opacity:.35;z-index:-1;pointer-events:none}
+  .b1{width:420px;height:420px;background:#6366f1;top:-140px;right:-100px;animation:drift 14s ease-in-out infinite}
+  .b2{width:360px;height:360px;background:#14b8a6;bottom:-120px;left:-120px;animation:drift 17s ease-in-out infinite reverse}
+  .b3{width:260px;height:260px;background:#f59e0b;top:45%;left:60%;opacity:.18;animation:drift 20s ease-in-out infinite}
+  @keyframes drift{0%,100%{transform:translate(0,0) scale(1)}50%{transform:translate(-40px,30px) scale(1.08)}}
+  html.dark .blob{opacity:.22}
+
+  /* ---------- 导航 ---------- */
+  nav{
+    position:fixed;top:0;left:0;right:0;z-index:50;
+    display:flex;align-items:center;justify-content:space-between;
+    padding:14px clamp(20px,6vw,64px);
+    backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);
+    background:var(--bg);
+    background:color-mix(in srgb,var(--bg) 72%,transparent);
+    border-bottom:1px solid transparent; transition:border-color .3s;
+  }
+  nav.scrolled{border-bottom-color:var(--line)}
+  .logo{font-weight:800;font-size:19px;letter-spacing:.5px;text-decoration:none;color:var(--text)}
+  .logo span{background:var(--grad);-webkit-background-clip:text;background-clip:text;color:transparent}
+  .nav-right{display:flex;align-items:center;gap:6px}
+  .nav-links{display:flex;gap:4px}
+  .nav-links a{
+    color:var(--muted);text-decoration:none;font-size:14.5px;font-weight:500;
+    padding:7px 14px;border-radius:99px;transition:color .2s,background .2s;
+  }
+  .nav-links a:hover{color:var(--text);background:var(--bg2)}
+  .theme-btn{
+    width:38px;height:38px;border-radius:50%;border:1px solid var(--line);
+    background:var(--card);cursor:pointer;display:grid;place-items:center;
+    color:var(--text);transition:transform .25s;flex-shrink:0;
+  }
+  .theme-btn:hover{transform:rotate(30deg) scale(1.08)}
+  .theme-btn svg{width:18px;height:18px}
+  html.dark .icon-sun{display:block} html.dark .icon-moon{display:none}
+  .icon-sun{display:none}
+
+  /* ---------- Hero ---------- */
+  header{
+    min-height:100svh;display:flex;flex-direction:column;justify-content:center;align-items:center;
+    text-align:center;padding:110px 24px 60px;position:relative;
+  }
+  .avatar{
+    width:112px;height:112px;border-radius:32px;background:var(--grad);
+    display:grid;place-items:center;font-size:46px;font-weight:800;color:#fff;
+    box-shadow:0 14px 40px rgba(99,102,241,.35);margin-bottom:28px;
+    animation:pop .7s cubic-bezier(.2,1.4,.4,1) both;
+  }
+  @keyframes pop{from{opacity:0;transform:scale(.5) rotate(-8deg)}to{opacity:1;transform:none}}
+  h1{
+    font-size:clamp(42px,9vw,76px);font-weight:800;letter-spacing:1px;line-height:1.15;
+    animation:rise .7s .1s ease both;
+  }
+  h1 span{background:var(--grad);-webkit-background-clip:text;background-clip:text;color:transparent}
+  .typing{
+    margin-top:14px;font-size:clamp(17px,3.4vw,22px);color:var(--muted);font-weight:500;
+    animation:rise .7s .2s ease both;min-height:1.8em;
+  }
+  .typing .word{color:var(--accent);font-weight:700}
+  .typing .caret{display:inline-block;width:2px;height:1.1em;background:var(--accent);vertical-align:-.15em;animation:blink 1s steps(1) infinite;margin-left:2px}
+  @keyframes blink{50%{opacity:0}}
+  .hero-sub{
+    margin-top:20px;max-width:520px;color:var(--muted);font-size:15.5px;
+    animation:rise .7s .3s ease both;
+  }
+  .hero-tags{display:flex;flex-wrap:wrap;gap:10px;justify-content:center;margin-top:26px;animation:rise .7s .4s ease both}
+  .chip{
+    padding:7px 16px;border-radius:99px;background:var(--card);border:1px solid var(--line);
+    font-size:13.5px;font-weight:600;color:var(--muted);box-shadow:var(--shadow);
+    transition:transform .2s;
+  }
+  .chip:hover{transform:translateY(-3px)}
+  .chip i{font-style:normal;margin-right:6px}
+  .scroll-hint{
+    position:absolute;bottom:26px;color:var(--muted);font-size:12.5px;letter-spacing:2px;
+    animation:bob 2s ease-in-out infinite;
+  }
+  @keyframes bob{0%,100%{transform:translateY(0)}50%{transform:translateY(8px)}}
+  @keyframes rise{from{opacity:0;transform:translateY(22px)}to{opacity:1;transform:none}}
+
+  /* ---------- 区块通用 ---------- */
+  section{max-width:960px;margin:0 auto;padding:80px clamp(20px,6vw,40px)}
+  .sec-tag{
+    display:inline-flex;align-items:center;gap:8px;font-size:13px;font-weight:700;
+    color:var(--accent);letter-spacing:2px;margin-bottom:10px;
+  }
+  .sec-tag::before{content:"";width:26px;height:3px;border-radius:2px;background:var(--grad)}
+  h2{font-size:clamp(26px,5vw,36px);font-weight:800;margin-bottom:8px}
+  .sec-desc{color:var(--muted);font-size:15.5px;margin-bottom:44px;max-width:640px}
+  .reveal{opacity:0;transform:translateY(28px);transition:opacity .7s ease,transform .7s ease}
+  .reveal.in{opacity:1;transform:none}
+
+  /* ---------- 关于 ---------- */
+  .about-grid{display:grid;grid-template-columns:1.5fr 1fr;gap:22px}
+  .card{
+    background:var(--card);border:1px solid var(--line);border-radius:var(--radius);
+    padding:28px;box-shadow:var(--shadow);transition:transform .25s,box-shadow .25s;
+  }
+  .card:hover{transform:translateY(-4px)}
+  .about-text p{color:var(--muted);font-size:15.5px;margin-bottom:14px}
+  .about-text strong{color:var(--text)}
+  .about-text .hl{color:var(--accent);font-weight:700}
+  .stat-card{display:flex;flex-direction:column;gap:14px}
+  .stat{display:flex;align-items:center;gap:14px}
+  .stat-icon{
+    width:44px;height:44px;border-radius:13px;display:grid;place-items:center;
+    flex-shrink:0;font-size:20px;
+  }
+  .si1{background:rgba(99,102,241,.14)} .si2{background:rgba(20,184,166,.14)} .si3{background:rgba(245,158,11,.14)}
+  .stat b{font-size:17px;display:block;line-height:1.3}
+  .stat small{color:var(--muted);font-size:13px}
+
+  /* ---------- 技能 ---------- */
+  .skills-wrap{display:grid;grid-template-columns:repeat(3,1fr);gap:18px;margin-bottom:22px}
+  .skill-card{padding:26px}
+  .skill-card .sk-icon{font-size:30px;margin-bottom:12px;display:block}
+  .skill-card h3{font-size:18px;margin-bottom:6px}
+  .skill-card p{color:var(--muted);font-size:14px;margin-bottom:14px}
+  .bar{height:8px;border-radius:99px;background:var(--bg2);overflow:hidden}
+  .bar>div{height:100%;border-radius:99px;width:0;transition:width 1.2s cubic-bezier(.3,1,.4,1)}
+  .fill1{background:var(--grad)} .fill2{background:linear-gradient(120deg,#f59e0b,#ef4444)} .fill3{background:linear-gradient(120deg,#14b8a6,#3b82f6)}
+  .skill-note{
+    display:flex;align-items:center;gap:16px;background:var(--card);
+    border:1px dashed var(--accent);border-radius:var(--radius);padding:22px 26px;
+  }
+  .skill-note .big{font-size:34px}
+  .skill-note b{color:var(--accent)}
+  .skill-note p{color:var(--muted);font-size:14.5px}
+
+  /* ---------- 项目 ---------- */
+  .projects{display:grid;grid-template-columns:repeat(3,1fr);gap:18px}
+  .proj{padding:0;overflow:hidden;display:flex;flex-direction:column}
+  .proj-banner{height:110px;position:relative;display:grid;place-items:center;overflow:hidden}
+  .pb1{background:linear-gradient(135deg,#6366f1,#8b5cf6)}
+  .pb2{background:linear-gradient(135deg,#14b8a6,#0ea5e9)}
+  .pb3{background:linear-gradient(135deg,#f59e0b,#ef4444)}
+  .proj-banner svg{width:52px;height:52px;filter:drop-shadow(0 4px 10px rgba(0,0,0,.25))}
+  .proj-banner .grid-deco{
+    position:absolute;inset:0;opacity:.25;
+    background-image:radial-gradient(circle,rgba(255,255,255,.7) 1px,transparent 1.5px);
+    background-size:18px 18px;
+  }
+  .proj-body{padding:22px 24px 24px;display:flex;flex-direction:column;flex:1}
+  .proj-top{display:flex;align-items:center;justify-content:space-between;margin-bottom:10px}
+  .proj-top h3{font-size:18.5px}
+  .badge{font-size:11.5px;font-weight:700;padding:4px 10px;border-radius:99px;white-space:nowrap}
+  .bg-done{background:rgba(20,184,166,.15);color:#0d9488}
+  .bg-wip{background:rgba(245,158,11,.16);color:#d97706}
+  .bg-private{background:rgba(99,102,241,.14);color:var(--accent)}
+  .proj p{color:var(--muted);font-size:14px;margin-bottom:16px;flex:1}
+  .proj-tags{display:flex;flex-wrap:wrap;gap:7px}
+  .ptag{font-size:11.5px;font-weight:600;padding:3px 10px;border-radius:7px;background:var(--bg2);color:var(--muted)}
+  .proj-link{
+    margin-top:16px;font-size:13.5px;font-weight:700;color:var(--muted);
+    display:inline-flex;align-items:center;gap:6px;
+  }
+  .proj-link svg{width:14px;height:14px}
+
+  /* ---------- 页脚 ---------- */
+  footer{
+    text-align:center;padding:48px 24px 40px;color:var(--muted);font-size:13.5px;
+    border-top:1px solid var(--line);
+  }
+  footer .heart{color:#ef4444;display:inline-block;animation:beat 1.4s ease-in-out infinite}
+  @keyframes beat{0%,100%{transform:scale(1)}25%{transform:scale(1.25)}}
+  footer .made{margin-top:6px;font-size:12.5px;opacity:.75}
+
+  /* ---------- 响应式 ---------- */
+  @media (max-width:820px){
+    .about-grid,.projects{grid-template-columns:1fr}
+    .skills-wrap{grid-template-columns:1fr}
+    .nav-links{display:none}
+    section{padding:60px clamp(18px,6vw,30px)}
+  }
+  @media (max-width:480px){
+    .avatar{width:92px;height:92px;border-radius:26px;font-size:38px}
+    .card{padding:22px}
+  }
+  @media (prefers-reduced-motion:reduce){
+    *{animation:none!important;transition:none!important}
+    .reveal{opacity:1;transform:none}
+  }
+</style>
+</head>
+<body>
+<div class="blob b1"></div><div class="blob b2"></div><div class="blob b3"></div>
+
+<nav id="nav">
+  <a class="logo" href="#top">ZM<span>HYC</span></a>
+  <div class="nav-right">
+    <div class="nav-links">
+      <a href="#about">关于</a>
+      <a href="#skills">技能</a>
+      <a href="#projects">项目</a>
+    </div>
+    <button class="theme-btn" id="themeBtn" aria-label="切换深浅模式" title="切换深浅模式">
+      <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.8A9 9 0 1 1 11.2 3 7 7 0 0 0 21 12.8z"/></svg>
+      <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
+    </button>
+  </div>
+</nav>
+
+<header id="top">
+  <div class="avatar">Z</div>
+  <h1>你好，我是 <span>ZMHYC</span></h1>
+  <div class="typing">热衷于<span class="word" id="typed"></span><span class="caret"></span></div>
+  <p class="hero-sub">一名学生，一个喜欢把想法做成现实的人。相信好的设计能让工具变得有温度，也相信 AI 时代创造这件事，比以往任何时候都更触手可及。</p>
+  <div class="hero-tags">
+    <span class="chip"><i>🎨</i>设计爱好者</span>
+    <span class="chip"><i>⚙️</i>动手造东西</span>
+    <span class="chip"><i>🤖</i>Agent 原住民</span>
+    <span class="chip"><i>🎓</i>学生</span>
+  </div>
+  <div class="scroll-hint">SCROLL ↓</div>
+</header>
+
+<section id="about">
+  <div class="sec-tag">ABOUT · 关于我</div>
+  <h2>设计与创造，是我的热情所在</h2>
+  <p class="sec-desc"></p>
+  <div class="about-grid">
+    <div class="card about-text reveal">
+      <p>我是 <strong>ZMHYC</strong>，一名<strong>热衷于设计与创造</strong>的学生。比起单纯写代码，我更享受从零到一把一个想法<strong>亲手做成能用、好看的东西</strong>的整个过程——从界面长什么样，到逻辑怎么跑通。</p>
+      <p>我的工具箱里有 <span class="hl">C/C++、Python、HTML</span>，不过说实话，现在更多时候是和 AI 一起干活：我负责想清楚要做什么、长什么样，Agent 负责帮我把它变成现实。<span class="hl">这个网站本身就是这么诞生的。</span></p>
+      <p>未来我还想把更多想法落地——比如正在做的校园信息助手，就是希望让身边同学的生活更方便一点。</p>
+    </div>
+    <div class="card stat-card reveal">
+      <div class="stat">
+        <div class="stat-icon si1">🚀</div>
+        <div><b>3 个项目</b><small>从工具到平台，持续折腾中</small></div>
+      </div>
+      <div class="stat">
+        <div class="stat-icon si2">🧩</div>
+        <div><b>造物思维</b><small>先想清楚「为谁解决什么问题」</small></div>
+      </div>
+      <div class="stat">
+        <div class="stat-icon si3">✨</div>
+        <div><b>设计驱动</b><small>好看和好用，一个都不能少</small></div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="skills">
+  <div class="sec-tag">SKILLS · 技能</div>
+  <h2>我的工具箱</h2>
+  <p class="sec-desc">技术是手段，创造才是目的。</p>
+  <div class="skills-wrap">
+    <div class="card skill-card reveal">
+      <span class="sk-icon">⚡</span>
+      <h3>C / C++</h3>
+      <p>入门语言，打下了对底层和逻辑的直觉，也留下了和内存泄漏搏斗的回忆。</p>
+      <div class="bar"><div class="fill1" data-w="70%"></div></div>
+    </div>
+    <div class="card skill-card reveal">
+      <span class="sk-icon">🐍</span>
+      <h3>Python</h3>
+      <p>最顺手的瑞士军刀——写脚本、做工具、处理数据，快速把想法跑起来。</p>
+      <div class="bar"><div class="fill2" data-w="75%"></div></div>
+    </div>
+    <div class="card skill-card reveal">
+      <span class="sk-icon">🌐</span>
+      <h3>HTML / 前端</h3>
+      <p>把界面和交互做出来给你看的能力，你正在看的这个页面就是证明。</p>
+      <div class="bar"><div class="fill3" data-w="65%"></div></div>
+    </div>
+  </div>
+  <div class="skill-note reveal">
+    <span class="big">🤖</span>
+    <div>
+      <b>隐藏技能：Agent 协作开发</b>
+      <p>手写代码有点退化了，但我升级了玩法：用自然语言精确描述需求、拆解任务、验收成果，指挥多个 AI Agent 高效产出。<strong style="color:var(--text)">AI 负责敲键盘，我负责品味和决策。</strong></p>
+    </div>
+  </div>
+</section>
+
+<section id="projects">
+  <div class="sec-tag">PROJECTS · 项目</div>
+  <h2>我做过的东西</h2>
+  <p class="sec-desc">每一个都是从「要是能这样就好了」开始的。</p>
+  <div class="projects">
+    <div class="card proj reveal">
+      <div class="proj-banner pb1"><div class="grid-deco"></div>
+        <svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.6" stroke-linecap="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="7.5" cy="7.5" r="1" fill="#fff"/><circle cx="12" cy="7.5" r="1" fill="#fff"/><circle cx="16.5" cy="12" r="1" fill="#fff"/><circle cx="7.5" cy="16.5" r="1" fill="#fff"/><path d="M12 12h.01"/></svg>
+      </div>
+      <div class="proj-body">
+        <div class="proj-top"><h3>自动扫雷</h3><span class="badge bg-private">未公开</span></div>
+        <p>让算法替人玩扫雷：自动识别棋盘、计算安全格并完成一整局。一次「让机器替我干无聊事」的有趣尝试。</p>
+        <div class="proj-tags"><span class="ptag">自动化</span><span class="ptag">算法</span><span class="ptag">图像识别</span></div>
+        <span class="proj-link">项目整理中，敬请期待 →</span>
+      </div>
+    </div>
+    <div class="card proj reveal">
+      <div class="proj-banner pb2"><div class="grid-deco"></div>
+        <svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.6" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.5 3.5 5.5 3.5 9s-1 6.5-3.5 9c-2.5-2.5-3.5-5.5-3.5-9s1-6.5 3.5-9z"/></svg>
+      </div>
+      <div class="proj-body">
+        <div class="proj-top"><h3>浏览器多开</h3><span class="badge bg-private">未公开</span></div>
+        <p>解决「多个账号、多套环境同时在线」的需求，实现浏览器实例的批量独立运行与隔离管理。</p>
+        <div class="proj-tags"><span class="ptag">工具开发</span><span class="ptag">环境隔离</span><span class="ptag">效率</span></div>
+        <span class="proj-link">项目整理中，敬请期待 →</span>
+      </div>
+    </div>
+    <div class="card proj reveal">
+      <div class="proj-banner pb3"><div class="grid-deco"></div>
+        <svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.6" stroke-linecap="round"><path d="M22 10L12 5 2 10l10 5 10-5z"/><path d="M6 12v5c0 1.5 2.7 3 6 3s6-1.5 6-3v-5"/></svg>
+      </div>
+      <div class="proj-body">
+        <div class="proj-top"><h3>校园信息助手</h3><span class="badge bg-wip">开发中</span></div>
+        <p>把分散的课表、通知、活动等信息聚合到一处，让同学们不用再东翻西找。目前最投入的在建项目。</p>
+        <div class="proj-tags"><span class="ptag">校园服务</span><span class="ptag">信息聚合</span><span class="ptag">AI 应用</span></div>
+        <span class="proj-link">开发中，欢迎围观进展 →</span>
+      </div>
+    </div>
+  </div>
+</section>
+
+<footer>
+  <div>用 <span class="heart">♥</span> 与好奇心打造 · ZMHYC</div>
+  <div class="made">本页面由 AI Agent 协作完成 · 单 HTML 文件 · 手机电脑皆可畅读</div>
+</footer>
+
+<script>
+(function(){
+  // 主题：本地记忆 + 跟随系统
+  var root=document.documentElement;
+  var saved=null;
+  try{saved=localStorage.getItem('zmhyc-theme');}catch(e){}
+  if(saved==='dark'||(!saved&&matchMedia('(prefers-color-scheme:dark)').matches))root.classList.add('dark');
+  document.getElementById('themeBtn').onclick=function(){
+    root.classList.toggle('dark');
+    try{localStorage.setItem('zmhyc-theme',root.classList.contains('dark')?'dark':'light');}catch(e){}
+  };
+
+  // 导航滚动描边
+  var nav=document.getElementById('nav');
+  addEventListener('scroll',function(){nav.classList.toggle('scrolled',scrollY>10)},{passive:true});
+
+  // 打字机
+  var words=['设计。','创造。','折腾。','把想法变成现实。'],ti=0,ci=0,del=false,el=document.getElementById('typed');
+  (function tick(){
+    var w=words[ti];
+    el.textContent=w.slice(0,ci);
+    if(!del&&ci<w.length){ci++;setTimeout(tick,150);}
+    else if(!del){del=true;setTimeout(tick,1600);}
+    else if(ci>0){ci--;setTimeout(tick,70);}
+    else{del=false;ti=(ti+1)%words.length;setTimeout(tick,350);}
+  })();
+
+  // 滚动显现 + 技能条
+  var io=new IntersectionObserver(function(es){
+    es.forEach(function(e){
+      if(e.isIntersecting){
+        e.target.classList.add('in');
+        e.target.querySelectorAll('.bar>div').forEach(function(b){b.style.width=b.dataset.w;});
+        io.unobserve(e.target);
+      }
+    });
+  },{threshold:.15});
+  document.querySelectorAll('.reveal').forEach(function(n){io.observe(n);});
+})();
+</script>
+</body>
+</html>

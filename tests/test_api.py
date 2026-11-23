@@ -1,7 +1,8 @@
-"""`/v1` 接口测试：鉴权、游标、最新 N 篇、注册公众号、错误映射。"""
+"""`/v1` 接口测试：鉴权、游标、最新 N 篇、注册公众号。"""
 
 from __future__ import annotations
 
+import base64
 from pathlib import Path
 from typing import Any
 
@@ -30,7 +31,6 @@ from app.db import (
 )
 from app.health import create_app
 from app.state import State
-from app.wechrss_client import WechrssIntegrationError
 
 API_KEY = "test-api-key"
 
@@ -87,69 +87,28 @@ def make_config(
     )
 
 
-class FakeIntegration:
-    """假的 wechrss 客户端：记录调用，按预设返回/抛错。"""
-
-    def __init__(
-        self,
-        result: dict[str, Any] | None = None,
-        error: WechrssIntegrationError | None = None,
-    ):
-        self.result = result
-        self.error = error
-        self.calls: list[dict[str, Any]] = []
-
-    def add_account(
-        self,
-        *,
-        link: str | None = None,
-        book_id: str | None = None,
-        name: str | None = None,
-    ) -> dict[str, Any]:
-        self.calls.append({"link": link, "book_id": book_id, "name": name})
-        if self.error is not None:
-            raise self.error
-        return self.result or {
-            "ok": True,
-            "status": "added",
-            "account": {
-                "book_id": "MP_WXS_9",
-                "name": "新号",
-                "sync": "scheduled",
-            },
-            "account_issue": None,
-            "wechrss_version": "4.2.0",
-        }
-
-
 def make_client(
     tmp_path: Path,
-    integration: FakeIntegration | None = None,
     *,
     site: SiteConfig | None = None,
 ) -> tuple[TestClient, AppConfig]:
     config = make_config(tmp_path, site=site)
-    app = create_app(
-        config,
-        State(service_id="service-id"),
-        integration=integration or FakeIntegration(),
-    )
+    app = create_app(config, State(service_id="service-id"))
     return TestClient(app), config
 
 
-def seed(tmp_path: Path, config: AppConfig) -> int:
-    """建一个公众号 + 5 篇文章，feed.seq 依次为 1..5。"""
+def seed(tmp_path: Path, config: AppConfig) -> str:
+    """建一个公众号 + 5 篇文章，feed.seq 依次为 1..5。返回 account_key。"""
 
     init_db(config.paths.db_file)
     conn = connect(config.paths.db_file)
     try:
-        account_id, _ = upsert_account(
-            conn, "wechat", "MP_WXS_1", "测试号", now_iso()
-        )
+        upsert_account(conn, "wechat", "MP_WXS_1", "测试号", now_iso())
         for i in range(1, 6):
             upsert_article(
                 conn,
-                account_id,
+                "wechat",
+                "MP_WXS_1",
                 f"review-{i}",
                 {
                     "url": f"https://mp.weixin.qq.com/s/{i}",
@@ -157,15 +116,12 @@ def seed(tmp_path: Path, config: AppConfig) -> int:
                     "title": f"标题{i}",
                     "summary": f"摘要{i}",
                     "cover_url": f"https://img.example.com/{i}.jpg",
-                    "author": "作者",
                     "published_at": f"2026-11-0{i}T09:00:00+08:00",
-                    "read_num": i * 10,
-                    "like_num": i,
                 },
                 f"2026-11-06T10:00:0{i}+08:00",
             )
         conn.commit()
-        return account_id
+        return "MP_WXS_1"
     finally:
         conn.close()
 
@@ -288,11 +244,13 @@ def test_unregistered_account_returns_404(tmp_path: Path) -> None:
 
 def test_inactive_account_returns_404(tmp_path: Path) -> None:
     client, config = make_client(tmp_path)
-    account_id = seed(tmp_path, config)
+    account_key = seed(tmp_path, config)
 
     conn = connect(config.paths.db_file)
     try:
-        conn.execute("UPDATE account SET active = 0 WHERE id = ?", (account_id,))
+        conn.execute(
+            "UPDATE account SET active = 0 WHERE account_key = ?", (account_key,)
+        )
         conn.commit()
     finally:
         conn.close()
@@ -314,7 +272,7 @@ def test_inactive_account_returns_404(tmp_path: Path) -> None:
         )
         conn.commit()
         row = conn.execute(
-            "SELECT active FROM account WHERE id = ?", (account_id,)
+            "SELECT active FROM account WHERE account_key = ?", (account_key,)
         ).fetchone()
         assert row["active"] == 1
     finally:
@@ -485,52 +443,62 @@ def test_cursor_beyond_max_returns_410(tmp_path: Path) -> None:
     assert response.json()["error"]["code"] == "cursor_gone"
 
 
-def test_enrichment_update_appears_as_event(tmp_path: Path) -> None:
+def test_enrichment_does_not_create_event(tmp_path: Path) -> None:
+    """手动补全只改文章，**不发 feed 事件**（已经没有 updated 事件）。"""
     client, config = make_client(tmp_path)
-    account_id = seed(tmp_path, config)
+    seed(tmp_path, config)
     headers = {"X-API-Key": API_KEY}
+    article_key = "wechat:MP_WXS_1:review-5"
 
     conn = connect(config.paths.db_file)
     try:
-        row = conn.execute(
-            "SELECT * FROM article WHERE account_id = ? AND dedupe_key = ?",
-            (account_id, "review-5"),
-        ).fetchone()
-        apply_enrichment(
+        # 模拟抓取时没有摘要的文章
+        conn.execute(
+            "UPDATE article SET summary = NULL, summary_status = 'pending' "
+            "WHERE article_key = ?",
+            (article_key,),
+        )
+        changed = apply_enrichment(
             conn,
-            row,
+            article_key,
             summary="补好的摘要",
             url=None,
             cover_url=None,
-            published_at=None,
-            status="ready",
             now="2026-11-06T11:00:00+08:00",
         )
         conn.commit()
     finally:
         conn.close()
 
+    assert changed is True
+
+    # 增量接口看不到任何新事件，游标也不动
     data = client.get(
         "/v1/articles",
         params={"account": "MP_WXS_1", "cursor": 5},
         headers=headers,
     ).json()
 
-    assert data["count"] == 1
-    item = data["items"][0]
-    assert item["kind"] == "updated"
-    assert item["review_id"] == "review-5"
-    assert item["summary"] == "补好的摘要"
-    assert data["next_cursor"] == 6
+    assert data["count"] == 0
+    assert data["items"] == []
+    assert data["next_cursor"] == 5
+    assert data["has_more"] is False
 
+    # 但文章本身已经是补好的值
     latest = client.get(
         "/v1/articles/latest",
         params={"account": "MP_WXS_1", "limit": 1},
         headers=headers,
     ).json()
+    assert latest["items"][0]["article_key"] == article_key
     assert latest["items"][0]["review_id"] == "review-5"
-    assert latest["items"][0]["kind"] == "updated"
-    assert latest["cursor"] == 6
+    assert latest["items"][0]["summary"] == "补好的摘要"
+    assert latest["items"][0]["kind"] == "new"
+    assert latest["cursor"] == 5
+
+    post = client.get(f"/v1/posts/{article_key}", headers=headers).json()
+    assert post["post"]["id"] == article_key
+    assert post["post"]["summary"] == "补好的摘要"
 
 
 def test_item_payload_shape(tmp_path: Path) -> None:
@@ -546,7 +514,7 @@ def test_item_payload_shape(tmp_path: Path) -> None:
     assert set(item) == {
         "seq",
         "kind",
-        "article_id",
+        "article_key",
         "review_id",
         "url",
         "url_status",
@@ -556,43 +524,46 @@ def test_item_payload_shape(tmp_path: Path) -> None:
         "cover_url",
         "published_at",
         "first_seen_at",
-        "updated_at",
         "ingested_at",
     }
+    assert item["article_key"] == "wechat:MP_WXS_1:review-5"
+    assert item["review_id"] == "review-5"
+    assert item["kind"] == "new"
     assert item["url"] == "https://mp.weixin.qq.com/s/5"
     assert item["url_status"] == "ready"
     assert item["title"] == "标题5"
 
 
 # ---------------------------------------------------------------------------
-# 注册公众号
+# 注册公众号（内化：不再转发 wechrss）
 # ---------------------------------------------------------------------------
 
 
-def test_post_account_added_and_synced_locally(tmp_path: Path) -> None:
-    integration = FakeIntegration()
-    client, config = make_client(tmp_path, integration)
+def _biz_link(bid: str) -> str:
+    """造一个带 `__biz` 的长链：解析它不需要任何网络请求。"""
+
+    biz = base64.b64encode(bid.encode("utf-8")).decode("ascii")
+    return f"https://mp.weixin.qq.com/s?__biz={biz}&mid=1&idx=1&sn=abc"
+
+
+def test_post_account_by_book_id_creates_locally(tmp_path: Path) -> None:
+    client, config = make_client(tmp_path)
+    headers = {"X-API-Key": API_KEY}
 
     response = client.post(
-        "/v1/accounts",
-        json={"link": "https://mp.weixin.qq.com/s/abc"},
-        headers={"X-API-Key": API_KEY},
+        "/v1/accounts", json={"book_id": "MP_WXS_9"}, headers=headers
     )
     data = response.json()
 
     assert response.status_code == 200
     assert data["ok"] is True
     assert data["status"] == "added"
+    assert data["created_locally"] is True
     assert data["account"] == {
         "channel": "wechat",
         "key": "MP_WXS_9",
-        "name": "新号",
+        "name": "MP_WXS_9",
     }
-    assert data["created_locally"] is True
-    assert data["sync"] == "scheduled"
-    assert integration.calls == [
-        {"link": "https://mp.weixin.qq.com/s/abc", "book_id": None, "name": None}
-    ]
 
     conn = connect(config.paths.db_file)
     try:
@@ -603,62 +574,93 @@ def test_post_account_added_and_synced_locally(tmp_path: Path) -> None:
         conn.close()
 
     assert row is not None
-    assert row["display_name"] == "新号"
+    assert row["channel"] == "wechat"
+    assert row["display_name"] == "MP_WXS_9"
 
     # 再查一次：账号已经能被读接口识别
     latest = client.get(
         "/v1/articles/latest",
         params={"account": "MP_WXS_9"},
-        headers={"X-API-Key": API_KEY},
+        headers=headers,
     )
     assert latest.status_code == 200
 
 
-def test_post_existing_account_is_idempotent(tmp_path: Path) -> None:
-    integration = FakeIntegration(
-        result={
-            "ok": True,
-            "status": "exists",
-            "account": {
-                "book_id": "MP_WXS_9",
-                "name": "新号",
-                "sync": "scheduled",
-            },
-            "account_issue": None,
-            "wechrss_version": "4.2.0",
-        }
-    )
-    client, _ = make_client(tmp_path, integration)
-    headers = {"X-API-Key": API_KEY}
+def test_post_account_normalizes_numeric_book_id(tmp_path: Path) -> None:
+    """纯数字 BID 会被规范成 `MP_WXS_<数字>`。"""
+    client, _ = make_client(tmp_path)
 
-    client.post(
-        "/v1/accounts", json={"book_id": "MP_WXS_9"}, headers=headers
-    )
+    data = client.post(
+        "/v1/accounts",
+        json={"book_id": " 3073501248 "},
+        headers={"X-API-Key": API_KEY},
+    ).json()
+
+    assert data["account"]["key"] == "MP_WXS_3073501248"
+
+
+def test_post_account_by_link_decodes_biz_without_network(
+    tmp_path: Path,
+) -> None:
+    """长链带 `__biz`：本地 Base64 解码出公众号 ID，一次网络都不发。"""
+    client, _ = make_client(tmp_path)
+
     response = client.post(
-        "/v1/accounts", json={"book_id": "MP_WXS_9"}, headers=headers
+        "/v1/accounts",
+        json={"link": _biz_link("3073501248")},
+        headers={"X-API-Key": API_KEY},
     )
     data = response.json()
 
     assert response.status_code == 200
-    assert data["status"] == "exists"
-    assert data["created_locally"] is False
+    assert data["status"] == "added"
+    assert data["account"] == {
+        "channel": "wechat",
+        "key": "MP_WXS_3073501248",
+        "name": "MP_WXS_3073501248",
+    }
+
+
+def test_post_existing_account_is_idempotent(tmp_path: Path) -> None:
+    client, config = make_client(tmp_path)
+    headers = {"X-API-Key": API_KEY}
+
+    first = client.post(
+        "/v1/accounts", json={"book_id": "MP_WXS_9"}, headers=headers
+    ).json()
+    second = client.post(
+        "/v1/accounts", json={"book_id": "MP_WXS_9"}, headers=headers
+    ).json()
+
+    assert first["status"] == "added"
+    assert first["created_locally"] is True
+    assert second["status"] == "exists"
+    assert second["created_locally"] is False
+
+    conn = connect(config.paths.db_file)
+    try:
+        row = conn.execute(
+            "SELECT COUNT(*) AS n FROM account WHERE account_key = 'MP_WXS_9'"
+        ).fetchone()
+    finally:
+        conn.close()
+
+    assert row["n"] == 1
 
 
 def test_post_account_requires_identifiers(tmp_path: Path) -> None:
-    integration = FakeIntegration()
-    client, _ = make_client(tmp_path, integration)
-    headers = {"X-API-Key": API_KEY}
+    client, _ = make_client(tmp_path)
 
-    response = client.post("/v1/accounts", json={}, headers=headers)
+    response = client.post(
+        "/v1/accounts", json={}, headers={"X-API-Key": API_KEY}
+    )
 
     assert response.status_code == 400
     assert response.json()["error"]["code"] == "bad_request"
-    assert integration.calls == []
 
 
 def test_post_account_rejects_unsupported_channel(tmp_path: Path) -> None:
-    integration = FakeIntegration()
-    client, _ = make_client(tmp_path, integration)
+    client, _ = make_client(tmp_path)
 
     response = client.post(
         "/v1/accounts",
@@ -668,78 +670,46 @@ def test_post_account_rejects_unsupported_channel(tmp_path: Path) -> None:
 
     assert response.status_code == 400
     assert response.json()["error"]["code"] == "unsupported_channel"
-    assert integration.calls == []
 
 
-def test_post_account_passes_name_and_book_id(tmp_path: Path) -> None:
-    integration = FakeIntegration()
-    client, _ = make_client(tmp_path, integration)
+def test_post_account_passes_name_through(tmp_path: Path) -> None:
+    client, _ = make_client(tmp_path)
 
-    client.post(
+    data = client.post(
         "/v1/accounts",
         json={"book_id": "MP_WXS_9", "name": "指定名字"},
         headers={"X-API-Key": API_KEY},
-    )
+    ).json()
 
-    assert integration.calls == [
-        {"link": None, "book_id": "MP_WXS_9", "name": "指定名字"}
-    ]
+    assert data["account"] == {
+        "channel": "wechat",
+        "key": "MP_WXS_9",
+        "name": "指定名字",
+    }
 
 
-@pytest.mark.parametrize(
-    "wechrss_status,wechrss_code,expected_status,expected_code",
-    [
-        (400, "invalid_link", 400, "invalid_link"),
-        (400, "invalid_book_id", 400, "invalid_book_id"),
-        (502, "link_resolution_blocked", 502, "link_resolution_blocked"),
-        (401, "unauthorized", 502, "wechrss_auth_error"),
-        (403, "loopback_only", 502, "wechrss_auth_error"),
-        (503, "wechrss_busy", 503, "wechrss_busy"),
-        (503, "integration_disabled", 503, "integration_disabled"),
-        (500, "internal_error", 503, "wechrss_unavailable"),
-        (409, "conflict", 502, "wechrss_error"),
-    ],
-)
-def test_post_account_error_mapping(
-    tmp_path: Path,
-    wechrss_status: int,
-    wechrss_code: str,
-    expected_status: int,
-    expected_code: str,
-) -> None:
-    integration = FakeIntegration(
-        error=WechrssIntegrationError(
-            wechrss_status, wechrss_code, "wechrss 错误"
-        )
-    )
-    client, _ = make_client(tmp_path, integration)
+def test_post_account_rejects_bad_book_id(tmp_path: Path) -> None:
+    client, _ = make_client(tmp_path)
 
     response = client.post(
         "/v1/accounts",
-        json={"link": "https://mp.weixin.qq.com/s/abc"},
+        json={"book_id": "not-a-book-id"},
         headers={"X-API-Key": API_KEY},
     )
 
-    assert response.status_code == expected_status
-    assert response.json()["error"]["code"] == expected_code
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "invalid_book_id"
 
 
-def test_post_account_bad_wechrss_response(tmp_path: Path) -> None:
-    integration = FakeIntegration(
-        result={
-            "ok": True,
-            "status": "added",
-            "account": {"name": "缺 book_id"},
-            "account_issue": None,
-        }
-    )
-    client, _ = make_client(tmp_path, integration)
+def test_post_account_rejects_non_wechat_link(tmp_path: Path) -> None:
+    """非微信链接在本地校验就拒掉（不联网）。"""
+    client, _ = make_client(tmp_path)
 
     response = client.post(
         "/v1/accounts",
-        json={"book_id": "MP_WXS_9"},
+        json={"link": "https://example.com/post/1"},
         headers={"X-API-Key": API_KEY},
     )
 
-    assert response.status_code == 502
-    assert response.json()["error"]["code"] == "wechrss_bad_response"
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "invalid_link"

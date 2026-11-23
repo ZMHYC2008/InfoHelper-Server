@@ -65,6 +65,12 @@ class WechrssConfig:
     summary_interval_seconds: int
     url_backfill_interval_seconds: int
     url_backfill_per_hour: int
+    # 插件宿主入口（相对 root）。web_app 是回滚用的原入口。
+    plugin_entry: str = "plugin_host.py"
+    # WeRead 请求最小间隔（秒）。下限 2 秒是防封号底线。
+    request_interval_seconds: float = 2.0
+    # 单次 HTTP 超时（秒）
+    timeout_seconds: float = 20.0
 
 
 @dataclass(frozen=True)
@@ -328,6 +334,19 @@ def load_config(path: str | Path | None = None) -> AppConfig:
     if backfill_per_hour < 1:
         raise ConfigError("[wechrss].url_backfill_per_hour 必须大于 0")
 
+    # 插件化：入口文件与限速下限（老配置没有这两项也能启动）
+    plugin_entry = str(wechrss_raw.get("plugin_entry", "plugin_host.py")).strip()
+    if not plugin_entry:
+        plugin_entry = "plugin_host.py"
+    request_interval = float(wechrss_raw.get("request_interval_seconds", 2.0))
+    if request_interval < 2.0:
+        raise ConfigError(
+            "[wechrss].request_interval_seconds 不能小于 2 秒（微信风控底线）"
+        )
+    timeout_seconds = float(wechrss_raw.get("timeout_seconds", 20.0))
+    if timeout_seconds <= 0:
+        raise ConfigError("[wechrss].timeout_seconds 必须大于 0")
+
     # [hdusite] 是可选段：老配置没有它也能启动（默认关闭）
     hdusite_raw = raw.get("hdusite", {})
     if not isinstance(hdusite_raw, dict):
@@ -390,6 +409,9 @@ def load_config(path: str | Path | None = None) -> AppConfig:
             summary_interval_seconds=summary_interval,
             url_backfill_interval_seconds=backfill_interval,
             url_backfill_per_hour=backfill_per_hour,
+            plugin_entry=plugin_entry,
+            request_interval_seconds=request_interval,
+            timeout_seconds=timeout_seconds,
         ),
         seal=SealConfig(
             passphrase=passphrase,

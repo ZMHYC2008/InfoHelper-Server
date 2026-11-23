@@ -1,0 +1,440 @@
+"""微信同步（`app/sync.py`）测试。
+
+全部用假 fetcher / 假凭证，**不联网**：
+
+- 正常同步只写 `feed(kind='new')`；
+- 重复同步同一批不产生事件（新契约：抓到就不更新）；
+- 账号不存在时用 book_id 占位，已存在时不覆盖展示名；
+- 风控 / 登录失效写进 `app_meta.account_issue`；
+- `run_once` 只同步 active 的微信账号。
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from app import db as dbmod
+from app import sync
+from app.wechat.errors import (
+    AuthExpiredError,
+    FetcherError,
+    RiskControlError,
+    WeReadAuthError,
+)
+from app.wechat.models import Article, WeReadCredentials
+
+
+def make_config(tmp_path: Path) -> SimpleNamespace:
+    """sync 只用到 paths / wechrss 的少数字段，用最小假对象即可。"""
+
+    return SimpleNamespace(
+        paths=SimpleNamespace(
+            db_file=tmp_path / "data" / "info.db",
+            data_dir=tmp_path / "data",
+        ),
+        wechrss=SimpleNamespace(
+            credentials=tmp_path / "data" / "credentials.json",
+            request_interval_seconds=2.0,
+            timeout_seconds=20.0,
+            ingest_interval_seconds=30,
+        ),
+    )
+
+
+def make_article(
+    review_id: str,
+    title: str,
+    *,
+    url: str = "",
+    summary: str = "",
+    cover_url: str = "",
+    publish_at: int = 1700000000,
+) -> Article:
+    return Article(
+        review_id=review_id,
+        book_id="MP_WXS_1",
+        title=title,
+        summary=summary,
+        cover_url=cover_url,
+        url=url,
+        publish_at=publish_at,
+    )
+
+
+class FakeStore:
+    """只读写内存凭证，不碰 credentials.json。"""
+
+    def __init__(self, record: WeReadCredentials | None = None) -> None:
+        self.record = record
+        self.saved: list[WeReadCredentials] = []
+
+    def get_record(self) -> WeReadCredentials:
+        if self.record is None:
+            raise FetcherError("尚未登录微信读书，请先扫码登录")
+        return self.record
+
+    def save_record(self, record: WeReadCredentials) -> None:
+        self.saved.append(record)
+        self.record = record
+
+
+def seed_account(
+    config: SimpleNamespace,
+    account_key: str = "MP_WXS_1",
+    display_name: str = "测试号",
+    *,
+    channel: str = "wechat",
+    active: int = 1,
+) -> None:
+    dbmod.init_db(config.paths.db_file)
+    conn = dbmod.connect(config.paths.db_file)
+    try:
+        dbmod.upsert_account(
+            conn, channel, account_key, display_name, dbmod.now_iso()
+        )
+        if not active:
+            conn.execute(
+                "UPDATE account SET active = 0 "
+                "WHERE channel = ? AND account_key = ?",
+                (channel, account_key),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def patch_fetch(monkeypatch, articles: list[Article]) -> list[str]:
+    """把 `sync._fetch_articles` 换掉，返回收到的 book_id 列表。"""
+
+    calls: list[str] = []
+
+    def fake(config, store, book_id, *, limit, auth_client):
+        calls.append(book_id)
+        return list(articles)
+
+    monkeypatch.setattr(sync, "_fetch_articles", fake)
+    return calls
+
+
+def feed_kinds(config: SimpleNamespace) -> list[str]:
+    conn = dbmod.connect(config.paths.db_file)
+    try:
+        return [
+            row["kind"]
+            for row in conn.execute("SELECT kind FROM feed ORDER BY seq")
+        ]
+    finally:
+        conn.close()
+
+
+def account_issue(config: SimpleNamespace) -> str:
+    conn = dbmod.connect(config.paths.db_file)
+    try:
+        return dbmod.get_setting(conn, "account_issue")
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------- 正常同步
+
+
+def test_sync_account_writes_articles_and_new_events(
+    tmp_path: Path, monkeypatch
+) -> None:
+    config = make_config(tmp_path)
+    seed_account(config)
+    patch_fetch(
+        monkeypatch,
+        [
+            make_article(
+                "r1",
+                "标题1",
+                url="https://mp.weixin.qq.com/s/1?from=timeline",
+                summary="摘要1",
+                cover_url="https://img/1.jpg",
+            ),
+            make_article("r2", "标题2", publish_at=1700000100),
+        ],
+    )
+
+    stats = sync.sync_account(config, "MP_WXS_1", store=FakeStore())
+
+    assert stats.status == "ok"
+    assert stats.received == 2
+    assert stats.new == 2
+    assert stats.errors == []
+
+    conn = dbmod.connect(config.paths.db_file)
+    try:
+        articles = conn.execute(
+            "SELECT article_key, url, url_status, title, summary, cover_url, "
+            "published_at FROM article ORDER BY article_key"
+        ).fetchall()
+        assert [row["article_key"] for row in articles] == [
+            "wechat:MP_WXS_1:r1",
+            "wechat:MP_WXS_1:r2",
+        ]
+        assert articles[0]["title"] == "标题1"
+        assert articles[0]["summary"] == "摘要1"
+        assert articles[0]["cover_url"] == "https://img/1.jpg"
+        assert articles[0]["url_status"] == "ready"
+        # 没 URL 的文章状态是 pending，不是 ready
+        assert articles[1]["url"] is None
+        assert articles[1]["url_status"] == "pending"
+        # 发布时间按 publish_at 换算成 +08:00
+        assert articles[1]["published_at"] == "2023-11-15T06:15:00+08:00"
+    finally:
+        conn.close()
+
+    # 只发 new，一篇一条
+    assert feed_kinds(config) == ["new", "new"]
+    # 成功同步会清掉旧的 account_issue
+    assert account_issue(config) == ""
+
+
+def test_sync_account_twice_emits_no_updated_events(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """重复同步同一批：new=0，feed 不增加（没有 updated 事件）。"""
+
+    config = make_config(tmp_path)
+    seed_account(config)
+    patch_fetch(
+        monkeypatch,
+        [make_article("r1", "标题1"), make_article("r2", "标题2")],
+    )
+
+    first = sync.sync_account(config, "MP_WXS_1", store=FakeStore())
+    assert first.new == 2
+
+    second = sync.sync_account(config, "MP_WXS_1", store=FakeStore())
+
+    assert second.status == "ok"
+    assert second.received == 2
+    assert second.new == 0
+    assert feed_kinds(config) == ["new", "new"]
+
+
+# ---------------------------------------------------------------- 账号占位
+
+
+def test_sync_account_uses_book_id_when_account_missing(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """手动同步一个还没入库的号：先用 book_id 占位。"""
+
+    config = make_config(tmp_path)
+    patch_fetch(monkeypatch, [])
+
+    stats = sync.sync_account(config, "MP_WXS_9", store=FakeStore())
+
+    assert stats.status == "ok"
+    assert stats.received == 0
+
+    conn = dbmod.connect(config.paths.db_file)
+    try:
+        row = conn.execute(
+            "SELECT channel, account_key, display_name, active FROM account"
+        ).fetchone()
+    finally:
+        conn.close()
+
+    assert row is not None
+    assert row["channel"] == "wechat"
+    assert row["account_key"] == "MP_WXS_9"
+    assert row["display_name"] == "MP_WXS_9"
+    assert row["active"] == 1
+
+
+def test_sync_account_keeps_existing_display_name(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """已存在的账号不要被 book_id 覆盖掉真实名字。"""
+
+    config = make_config(tmp_path)
+    seed_account(config, "MP_WXS_1", "真实公众号名")
+    patch_fetch(monkeypatch, [])
+
+    sync.sync_account(config, "MP_WXS_1", store=FakeStore())
+
+    conn = dbmod.connect(config.paths.db_file)
+    try:
+        row = conn.execute(
+            "SELECT display_name FROM account WHERE account_key = 'MP_WXS_1'"
+        ).fetchone()
+    finally:
+        conn.close()
+
+    assert row["display_name"] == "真实公众号名"
+
+
+# ---------------------------------------------------------------- 错误状态
+
+
+def test_sync_account_risk_control_records_issue(
+    tmp_path: Path, monkeypatch
+) -> None:
+    config = make_config(tmp_path)
+    seed_account(config)
+
+    def boom(*args, **kwargs):
+        raise RiskControlError("微信读书返回风控/限频错误 -2041")
+
+    monkeypatch.setattr(sync, "_fetch_articles", boom)
+
+    stats = sync.sync_account(config, "MP_WXS_1", store=FakeStore())
+
+    assert stats.status == "risk_control"
+    assert "-2041" in stats.message
+    assert stats.new == 0
+    assert feed_kinds(config) == []
+    assert account_issue(config) == "risk_control"
+
+
+def test_sync_account_auth_expired_records_issue(
+    tmp_path: Path, monkeypatch
+) -> None:
+    config = make_config(tmp_path)
+    seed_account(config)
+
+    def boom(*args, **kwargs):
+        raise AuthExpiredError("续期失败")
+
+    monkeypatch.setattr(sync, "_fetch_articles", boom)
+
+    stats = sync.sync_account(config, "MP_WXS_1", store=FakeStore())
+
+    assert stats.status == "auth_expired"
+    assert stats.message == "续期失败"
+    assert account_issue(config) == "auth_expired"
+
+
+def test_sync_account_generic_fetch_error_is_error_status(
+    tmp_path: Path, monkeypatch
+) -> None:
+    config = make_config(tmp_path)
+    seed_account(config)
+
+    def boom(*args, **kwargs):
+        raise FetcherError("接口返回非 JSON")
+
+    monkeypatch.setattr(sync, "_fetch_articles", boom)
+
+    stats = sync.sync_account(config, "MP_WXS_1", store=FakeStore())
+
+    assert stats.status == "error"
+    assert account_issue(config) == "error"
+
+
+# ---------------------------------------------------------------- 续期
+
+
+def test_fetch_articles_refreshes_once_on_auth_expired(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """登录失效：续期一次后用新 token 重试，不能无限重试。"""
+
+    config = make_config(tmp_path)
+    old = WeReadCredentials(vid="1", accessToken="old-token")
+    new = WeReadCredentials(vid="1", accessToken="new-token")
+    store = FakeStore(old)
+    tokens: list[str] = []
+
+    class FakeClient:
+        def __init__(self, token: str) -> None:
+            self.token = token
+
+        def get_articles(self, book_id, *, count, synckey):
+            tokens.append(self.token)
+            if self.token == "old-token":
+                raise AuthExpiredError("登录失效")
+            return [make_article("r1", "标题1")]
+
+    def fake_make_client(config_, store_, *, record=None):
+        return FakeClient((record or store_.get_record()).accessToken)
+
+    class FakeAuthClient:
+        def refresh(self, record):
+            assert record.accessToken == "old-token"
+            return new
+
+    monkeypatch.setattr(sync, "_make_client", fake_make_client)
+
+    articles = sync._fetch_articles(
+        config,
+        store,
+        "MP_WXS_1",
+        limit=20,
+        auth_client=FakeAuthClient(),
+    )
+
+    assert [article.review_id for article in articles] == ["r1"]
+    assert tokens == ["old-token", "new-token"]
+    assert [record.accessToken for record in store.saved] == ["new-token"]
+
+
+def test_fetch_articles_raises_when_refresh_fails(tmp_path: Path, monkeypatch) -> None:
+    config = make_config(tmp_path)
+    store = FakeStore(WeReadCredentials(vid="1", accessToken="old-token"))
+
+    class FakeClient:
+        def get_articles(self, book_id, *, count, synckey):
+            raise AuthExpiredError("登录失效")
+
+    class FakeAuthClient:
+        def refresh(self, record):
+            raise WeReadAuthError("没有 refreshToken")
+
+    monkeypatch.setattr(
+        sync, "_make_client", lambda config_, store_, *, record=None: FakeClient()
+    )
+
+    with pytest.raises(AuthExpiredError) as info:
+        sync._fetch_articles(
+            config,
+            store,
+            "MP_WXS_1",
+            limit=20,
+            auth_client=FakeAuthClient(),
+        )
+
+    assert "续期失败" in str(info.value)
+    assert store.saved == []
+
+
+# ---------------------------------------------------------------- run_once
+
+
+def test_run_once_only_syncs_active_wechat_accounts(
+    tmp_path: Path, monkeypatch
+) -> None:
+    config = make_config(tmp_path)
+    seed_account(config, "MP_WXS_1", "活跃号")
+    seed_account(config, "MP_WXS_2", "停用号", active=0)
+    # 官网部门不是微信渠道，不能混进来
+    seed_account(config, "jwc", "教务处", channel="site")
+
+    calls = patch_fetch(monkeypatch, [])
+
+    results = sync.run_once(config)
+
+    assert calls == ["MP_WXS_1"]
+    assert [stats.book_id for stats in results] == ["MP_WXS_1"]
+    assert results[0].status == "ok"
+
+
+def test_run_once_honours_explicit_book_ids(tmp_path: Path, monkeypatch) -> None:
+    """显式给 book_ids 时不再查库，直接同步这些号。"""
+
+    config = make_config(tmp_path)
+    seed_account(config, "MP_WXS_2", "停用号", active=0)
+
+    calls = patch_fetch(monkeypatch, [])
+
+    results = sync.run_once(config, ["MP_WXS_2"])
+
+    assert calls == ["MP_WXS_2"]
+    assert [stats.book_id for stats in results] == ["MP_WXS_2"]
