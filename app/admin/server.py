@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import sqlite3
 import threading
 import time
@@ -268,6 +269,17 @@ def create_admin_app(config: AppConfig) -> FastAPI:
     @app.get("/style.css")
     def style_css() -> FileResponse:
         return FileResponse(str(web_dir / "style.css"), media_type="text/css")
+
+    @app.get("/avatars/{filename}")
+    def avatar(filename: str) -> FileResponse:
+        """账号头像（本地缓存，公开可读）。"""
+
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", filename):
+            raise HTTPException(404, "not found")
+        path = Path(config.paths.data_dir) / "avatars" / filename
+        if not path.is_file():
+            raise HTTPException(404, "not found")
+        return FileResponse(str(path))
 
     # ---------------------------------------------------------------- 总览
 

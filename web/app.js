@@ -228,16 +228,44 @@ async function loadAccounts() {
       .map(
         (item) => `
       <tr>
+        <td>${item.avatar_url ? `<img src="${esc(item.avatar_url)}" alt="" style="width:28px;height:28px;border-radius:50%;object-fit:cover">` : "—"}</td>
         <td>${esc(item.channel)}</td>
         <td>${esc(item.account_key)}</td>
         <td>${esc(item.display_name)}</td>
-        <td>${item.active ? "active" : "inactive"}</td>
+        <td>${item.enabled ? "on" : "off"}</td>
+        <td>
+          <input type="number" min="60" max="10080" value="${esc(item.sync_interval_minutes)}" data-interval style="width:80px">
+          <button class="ghost" data-save="${esc(item.channel)}|${esc(item.account_key)}">保存</button>
+        </td>
         <td>${esc(item.articles)}</td>
+        <td class="small">${esc(item.last_synced_at || "—")}</td>
       </tr>`
       )
       .join("");
+    rows.querySelectorAll("[data-save]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const [channel, key] = btn.dataset.save.split("|");
+        const input = btn.parentElement.querySelector("[data-interval]");
+        saveAccount(channel, key, Number(input.value));
+      });
+    });
   } catch (err) {
     showError(rows, err);
+  }
+}
+
+async function saveAccount(channel, key, interval) {
+  try {
+    await api(
+      `/api/accounts/${encodeURIComponent(channel)}/${encodeURIComponent(key)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({ interval_minutes: interval }),
+      }
+    );
+    loadAccounts();
+  } catch (err) {
+    alert(err.message);
   }
 }
 
