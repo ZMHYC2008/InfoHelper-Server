@@ -111,13 +111,13 @@ def run_source(db_file, source, with_body=True):
 
 
 def row_for(db_file, source, dedupe_key: str):
-    """按 (channel, account_key, dedupe_key) 取一行。"""
+    """按 (account_key, dedupe_key) 取一行（article 不再冗余 channel）。"""
     conn = dbmod.connect(db_file)
     try:
         return conn.execute(
             "SELECT title, summary, published_at FROM article "
-            "WHERE channel = ? AND account_key = 'jwc' AND dedupe_key = ?",
-            (ingest.CHANNEL, dedupe_key),
+            "WHERE account_key = 'jwc' AND dedupe_key = ?",
+            (dedupe_key,),
         ).fetchone()
     finally:
         conn.close()
@@ -361,3 +361,63 @@ def test_ensure_accounts_is_idempotent(db_file):
     second = ingest.ensure_accounts(db_file)
     assert first > 0
     assert second == 0
+
+
+# ---------------------------------------------------------------- 多学院
+
+
+def test_run_once_colleges_is_schoolwide_plus_selected(db_file, patch_fetch):
+    """`colleges=[...]` = 校级部门 ∪ 选中学院；没选的学院不注册。
+
+    列表页全部 404（不联网），只验证"要抓哪些账号"这一步。
+    """
+
+    from app.hdusite.sources import COLLEGE_DEPARTMENTS, DEPARTMENTS
+
+    patch_fetch(FakeFetcher({}))
+    colleges = ["计算机学院", "网络空间安全学院"]
+
+    stats = ingest.run_once(db_file, colleges=colleges, limit_sources=1)
+
+    expected = {dept.key for dept in DEPARTMENTS} | {
+        dept.key for dept in COLLEGE_DEPARTMENTS if dept.college in colleges
+    }
+
+    conn = dbmod.connect(db_file)
+    try:
+        keys = {
+            row["account_key"]
+            for row in conn.execute(
+                "SELECT account_key FROM account WHERE channel = 'site'"
+            )
+        }
+    finally:
+        conn.close()
+
+    assert keys == expected
+    assert "jwc" in keys  # 校级部门始终包含
+    assert "computer" in keys  # 选中的学院
+    assert "cybers" in keys
+    assert "me" not in keys  # 没选的学院不抓
+    assert stats.sources == 1  # limit_sources 生效
+
+
+def test_run_once_without_colleges_is_schoolwide_only(db_file, patch_fetch):
+    from app.hdusite.sources import DEPARTMENTS, departments_for_colleges
+
+    patch_fetch(FakeFetcher({}))
+    ingest.run_once(db_file, limit_sources=1)
+
+    conn = dbmod.connect(db_file)
+    try:
+        keys = {
+            row["account_key"]
+            for row in conn.execute(
+                "SELECT account_key FROM account WHERE channel = 'site'"
+            )
+        }
+    finally:
+        conn.close()
+
+    assert keys == {dept.key for dept in DEPARTMENTS}
+    assert keys == {dept.key for dept in departments_for_colleges([])}

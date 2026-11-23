@@ -66,7 +66,6 @@ def seeded(tmp_path: Path):
 
     dbmod.upsert_article(
         conn,
-        "wechat",
         "MP_WXS_1",
         "review-1",
         {
@@ -79,7 +78,6 @@ def seeded(tmp_path: Path):
     )
     dbmod.upsert_article(
         conn,
-        "site",
         "jwc",
         "a303037",
         {
@@ -93,7 +91,6 @@ def seeded(tmp_path: Path):
     )
     dbmod.upsert_article(
         conn,
-        "site",
         "computer",
         "a302544",
         {
@@ -156,7 +153,9 @@ def test_feed_endpoint_channel_filter(client):
     )
     body = r.json()
     assert body["count"] == 2
-    assert all(i["channel"] == "site" for i in body["items"])
+    # item 不再带 channel；用 source_key 判断来源
+    assert {item["source_key"] for item in body["items"]} == {"jwc", "computer"}
+    assert [item["title"] for item in body["items"]] == ["教务通知", "学院通知"]
 
 
 def test_feed_endpoint_pagination(client):
@@ -196,12 +195,32 @@ def test_feed_endpoint_account_filter(client):
     assert body["items"][0]["title"] == "学院通知"
 
 
-def test_feed_endpoint_item_has_account_fields(client):
+def test_feed_endpoint_item_has_source_key_only(client):
+    """v3：item 只有一个来源指向 `source_key`，不再带 channel/account_name。"""
     r = client.get("/v1/feed", headers={"X-API-Key": "test-key"})
     item = r.json()["items"][0]
-    assert item["channel"] == "wechat"
-    assert item["account_key"] == "MP_WXS_1"
-    assert item["account_name"] == "杭电学生"
+
+    assert item["source_key"] == "MP_WXS_1"
+    assert item["article_key"] == "MP_WXS_1:review-1"
+    assert "cursor" in item
+    assert "channel" not in item
+    assert "account_name" not in item
+    assert "dedupe_key" not in item
+
+
+def test_posts_endpoint_item_has_id_and_source_key_only(client):
+    """v3：`/v1/posts` 去掉 sender 对象，来源只有 `source_key`。"""
+
+    body = client.get("/v1/posts", headers={"X-API-Key": "test-key"}).json()
+
+    assert body["count"] == 3
+    item = body["items"][0]
+    assert item["id"] == "MP_WXS_1:review-1"
+    assert item["source_key"] == "MP_WXS_1"
+    assert item["kind"] == "article"
+    assert "sender" not in item
+    assert "channel" not in item
+    assert item["title"] == "微信文章一"
     assert "cursor" in item
 
 
@@ -241,7 +260,8 @@ def test_feed_query_filters_site_only(seeded):
         conn.close()
 
     assert len(rows) == 2
-    assert all(r["channel"] == "site" for r in rows)
+    # article 行不再有 channel；来源看 account_key
+    assert {row["account_key"] for row in rows} == {"jwc", "computer"}
     # 按发布时间倒序
     assert rows[0]["title"] == "教务通知"
     assert rows[1]["title"] == "学院通知"
@@ -355,8 +375,8 @@ def test_article_body_key_uses_boda_article_id_in_url():
 def test_article_body_key_falls_back_to_article_key():
     """URL 里没有博达文章 id 时，退回 article_key（字符串，不再转 int）。"""
     assert (
-        make_body_key("https://x.edu.cn/other.htm", "wechat:MP_WXS_1:review-1")
-        == "#wechat:MP_WXS_1:review-1"
+        make_body_key("https://x.edu.cn/other.htm", "MP_WXS_1:review-1")
+        == "#MP_WXS_1:review-1"
     )
 
 
@@ -384,13 +404,13 @@ def dup_db(tmp_path: Path):
         "summary": "考试安排",
         "published_at": "2026-11-16T00:00:00+08:00",
     }
-    dbmod.upsert_article(conn, "site", "jwc", "a302913", dict(fields), now)
+    dbmod.upsert_article(conn, "jwc", "a302913", dict(fields), now)
 
     fields2 = dict(fields)
     fields2["url"] = (
         "https://hq.hdu.edu.cn/2026/1116/c12998a302913/page.htm"
     )
-    dbmod.upsert_article(conn, "site", "hq", "a302913", fields2, now)
+    dbmod.upsert_article(conn, "hq", "a302913", fields2, now)
 
     # 另一篇标题相同但其实是不同文章（后勤发过两次"处理废旧物资"）
     fields3 = {
@@ -398,7 +418,7 @@ def dup_db(tmp_path: Path):
         "title": "关于参加四六级口语考试的通知",  # 故意同标题
         "published_at": "2026-10-27T00:00:00+08:00",
     }
-    dbmod.upsert_article(conn, "site", "hq", "a302314", fields3, now)
+    dbmod.upsert_article(conn, "hq", "a302314", fields3, now)
 
     conn.commit()
     conn.close()
@@ -449,7 +469,7 @@ def test_deduplication_precedes_pagination(client, seeded, route):
             key = f"dept-{n}"
             dbmod.upsert_account(conn, "site", key, key, now)
             dbmod.upsert_article(
-                conn, "site", key, "a1234",
+                conn, key, "a1234",
                 {
                     "url": f"https://{key}.hdu.edu.cn/c{n}a1234/page.htm",
                     "published_at": "2026-11-20T00:00:00+08:00",
@@ -463,9 +483,9 @@ def test_deduplication_precedes_pagination(client, seeded, route):
     headers = {"X-API-Key": "test-key"}
     params = {"limit": 1, "channel": "site"}
     for key, has_more in [
-        ("site:dept-7:a1234", True),
-        ("site:jwc:a303037", True),
-        ("site:computer:a302544", False),
+        ("dept-7:a1234", True),
+        ("jwc:a303037", True),
+        ("computer:a302544", False),
     ]:
         response = client.get(f"/v1/{route}", headers=headers, params=params)
         assert response.status_code == 200

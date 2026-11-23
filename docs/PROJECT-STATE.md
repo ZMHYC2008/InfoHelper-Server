@@ -89,25 +89,31 @@ Gitee 公告栏 endpoint.json（AES-256-GCM，只放 api_base）
 ## 4. 数据模型（`data/info.db`）
 
 ```sql
-account(channel, account_key, display_name, active, enabled, kind,
-        avatar_url, sync_interval_minutes, last_synced_at, next_sync_at,
-        created_at, PRIMARY KEY(channel, account_key))
+account(account_key TEXT PRIMARY KEY, channel, display_name, kind, avatar_url,
+        sync_interval_minutes, quiet_hours, next_sync_at, last_synced_at,
+        last_status, created_at)
 
-article(article_key TEXT PRIMARY KEY,   -- "<channel>:<account_key>:<dedupe_key>"
-        channel, account_key, dedupe_key,
+article(article_key TEXT PRIMARY KEY,   -- "<account_key>:<dedupe_key>"
+        account_key, dedupe_key,
         url, url_status, title, summary, summary_status, cover_url,
         published_at, first_seen_at,
-        UNIQUE(channel, account_key, dedupe_key))
+        UNIQUE(account_key, dedupe_key))
 
 feed(seq INTEGER PRIMARY KEY AUTOINCREMENT, article_key, kind, created_at)
 
-app_meta(key TEXT PRIMARY KEY, value TEXT)   -- account_issue 等
+app_meta(key TEXT PRIMARY KEY, value TEXT)   -- account_issue / risk_pause_until
 
 request_log(...) / ip_ban(...)               -- 阶段 4，不变
 ```
 
 - **身份**：`account_key`（稳定业务键：微信 `MP_WXS_<bid>`、官网部门 `jwc`）；
   文章用 `article_key`。**没有自增 id 对外**。
+- **抓取控制**：
+  - `next_sync_at` 到点尝试一次；NULL = 暂停/不抓。
+  - `sync_interval_minutes`：0 = 继承全局 `[sync].default_interval_minutes`（默认 360）。
+  - `quiet_hours`：空 = 继承全局 `[sync].quiet_hours`；支持跨午夜。
+  - `last_status`：ok / risk_control / auth_expired / error。
+  - 全局门闩 `app_meta.risk_pause_until` 非 0 时整段不探测，人工 `--resume`。
 - `dedupe_key`：微信 = `review_id`（微信读书的内部 ID，不是微信的 mid）；
   官网 = 博达文章 id `a<数字>`（跨栏目稳定）。
 - `url`：长链优先，入库前归一化——只保留 `__biz, mid, idx, sn`，
@@ -141,43 +147,46 @@ item 结构（`/v1/posts`）：
 
 ```json
 {
-  "id": "wechat:MP_WXS_3073501248:MP_WXS_..._qKIzz...",
-  "source": {"key": "MP_WXS_3073501248", "name": "杭电学生",
-             "channel": "wechat", "kind": "公众号"},
+  "id": "MP_WXS_3073501248:MP_WXS_..._qKIzz...",
+  "source_key": "MP_WXS_3073501248",
+  "kind": "article",
   "title": "...", "summary": "...", "cover_url": "...",
   "url": "https://mp.weixin.qq.com/s?__biz=...&mid=...&idx=...&sn=...",
   "published_at": "2026-11-06T12:39:24+08:00",
-  "cursor": "2026-11-06T12:39:24+08:00|wechat:..."
+  "cursor": "2026-11-06T12:39:24+08:00|MP_WXS_3073501248:..."
 }
 ```
 
-- 没有 `article_id` / `review_id` / `account_key` 这些旧名字。
-- `/v1/articles` 的 item 仍带 `seq`。
+- 文章只留唯一指向 `id`；来源只有 `source_key`，名称/图标去 `/v1/accounts` 查。
+- 没有 `article_id` / `review_id`。
+- `/v1/articles` 的 item 仍带 `seq`，外层只给 `account_key`。
 - `/v1/posts` 列表不返回正文；正文由客户端抓。
 
-## 6. 当前状态（2026-11-23 19:40）
+## 6. 当前状态（2026-11-23 21:55）
 
-- 数据库迁移完成：11 account / 362 article / 611 feed，`feed.seq` 原值保留。
+- 数据库迁移完成（v3）：11 account / 364 article / 615 feed，`feed.seq` 原值保留。
 - 微信内化完成：`app/wechat/` + `app/sync.py`，wechrss 进程/DB/ingest/enrich 全部移除。
-- 测试：**272 passed**（含 GPT 优化轮新增用例）。
+- 测试：**285 passed**（v3 模型 + 客户端契约收敛）。
 - **微信登录态已恢复**（用户扫码）：`app.sync --once --book ...` 返回
   `status=ok received=5 new=0`。之前 401 的真实原因是内化时漏了 eink 的
   `version_headers`，已修。
 - 服务当前未运行；上次发布地址 `http://j33634bb.natappfree.cc`。
-- 客户端（`E:\my_project\InfoHelper\AndroidAPP`）的契约文档已改为 `id` + `source`
-  （`docs/contracts/content.md`、`ui-navigation.md`），Kotlin 代码待按文档改。
+- **客户端契约在服务端**：`docs/android-kmp-terminal-guide.md` 已更新到
+  `id` + `source_key` + `GET /v1/accounts`；`AndroidAPP` 仓库没有动
+  （我们不直接管客户端）。
 - **账号头像**：官网 3 个已抓（`data/avatars/site_*.png|ico`），
   `account.avatar_url` 已填；微信 8 个等风控恢复后跑
   `python tools/fetch_avatars.py --wechat`。
-- **每号周期**：`account.sync_interval_minutes` 默认 360；
+- **抓取控制（v3）**：账号 `next_sync_at` + `sync_interval_minutes` +
+  `quiet_hours`；0/空表示继承全局 `[sync]` 默认（周期 360、时段空）。
   `run_forever` 每 60s 只做本地到期检查，只同步 due 的号。
 - **微信风控（2026-11-23）**：完整分析见 [`wechat-risk-analysis.md`](wechat-risk-analysis.md)。
   - 根因是**调度**：原来每 30s 全量扫所有号，风控后退避 5s→600s 继续打；
     wechrss 是"每源 6 小时 + 风控后持久停机"。
   - 已加持久停机门闩 `app_meta.risk_pause_until`（当前暂停到 2026-11-24 03:11），
     后台/控制台/CLI 全部共享；期间不发任何出站请求。
-  - 轮询改为 `[wechrss].sync_interval_seconds = 1800`；风控暂停
-    `risk_pause_seconds = 21600`；429 会读 `Retry-After`。
+  - 正常调度改为按账号 `next_sync_at`；风控暂停 `risk_pause_seconds = 21600`；
+    429 会读 `Retry-After`。
   - 确认上游恢复后，用 `python -m app.sync --resume` 或控制台「解除暂停」。
 
 ## 7. 微信内化：为什么、怎么做的
@@ -223,12 +232,11 @@ wechrss 4.2.0 是完整 Flask 应用（Web UI + Scheduler + RSS/webhook/OPML/过
 - supervisor 会自动拉起（日志 `logs/admin.log`）。
 - 后端 `app/admin/server.py`；前端 `web/index.html` + `app.js` + `style.css`
   （原生 JS、无构建、无 CDN）。
-- 页面：总览 / 文章 / 账号 / 抓取与扫码登录 / 请求治理 / 日志 / 配置。
-- 同步是**后台任务**（`/api/sync/status` 轮询进度）；遇到登录失效/风控会
-  提前结束并提示 `stopped`。
-- 文章页支持按 `summary_status` / `url_status` 筛选，单条或批量补全（≤20 条）。
-- 总览有隧道卡片：`data/state.json` 的当前公网地址 + supervisor 最近 natapp 状态。
-- 补全：微信走 `get_review_single`，官网抓一次正文；只填空、不发 feed 事件。
+- 页面：总览 / 文章（全字段 + 单条/批量补全）/ 账号 / 抓取与扫码登录 /
+  请求治理 / 日志 / 配置。
+- 账号页显示：头像、周期（继承/自定义）、禁止时段（继承/自定义）、
+  下次抓取、上次状态；可直接改周期和时段。
+- 同步是后台任务（`/api/sync/status` 轮询）；风控暂停期所有入口 409。
 
 ## 9. 常用命令
 

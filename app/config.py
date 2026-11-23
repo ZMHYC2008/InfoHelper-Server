@@ -123,6 +123,8 @@ class HduSiteConfig:
     college: str
     # 多选学院；非空时优先于 college。空 = 只抓校级公共栏目。
     colleges: tuple[str, ...] = ()
+    # true = 抓全部 19 个学院（默认）
+    all_colleges: bool = True
     # 抓取间隔（秒）。官网更新以"天"为单位，30 分钟足够。
     interval_seconds: int = 1800
 
@@ -134,6 +136,27 @@ class AdminConfig:
     enabled: bool = True
     host: str = "127.0.0.1"
     port: int = 8001
+
+
+@dataclass(frozen=True)
+class SyncDefaultsConfig:
+    """全局抓取默认值；账号可以单独覆盖。"""
+
+    default_interval_minutes: int = 360
+    # 禁止抓取时段，如 "23:00-07:00"；空 = 不限制。
+    quiet_hours: str = ""
+
+
+def _valid_quiet(value: str) -> bool:
+    try:
+        start, end = value.split("-", 1)
+        for part in (start, end):
+            hour, minute = part.strip().split(":", 1)
+            if not (0 <= int(hour) <= 23 and 0 <= int(minute) <= 59):
+                return False
+    except (ValueError, AttributeError):
+        return False
+    return True
 
 
 @dataclass(frozen=True)
@@ -156,6 +179,7 @@ class AppConfig:
     site: SiteConfig
     paths: PathsConfig
     admin: AdminConfig = field(default_factory=AdminConfig)
+    sync: SyncDefaultsConfig = field(default_factory=SyncDefaultsConfig)
     # 放最后并带默认值：老配置和测试里手写 AppConfig 时不必关心它
     hdusite: HduSiteConfig = field(
         default_factory=lambda: HduSiteConfig(
@@ -339,6 +363,9 @@ def load_config(path: str | Path | None = None) -> AppConfig:
     hdusite_interval = hdusite_raw.get("interval_seconds", 1800)
     if not isinstance(hdusite_interval, int) or hdusite_interval < 60:
         raise ConfigError("[hdusite].interval_seconds 必须是不小于 60 的整数")
+    hdusite_all_colleges = hdusite_raw.get("all_colleges", True)
+    if not isinstance(hdusite_all_colleges, bool):
+        raise ConfigError("[hdusite].all_colleges 必须是布尔值")
 
     # 校验学院名：拼错了直接报错，别等跑起来才发现一个都没抓
     hdusite_college = hdusite_college.strip()
@@ -376,6 +403,19 @@ def load_config(path: str | Path | None = None) -> AppConfig:
     admin_port = int(admin_raw.get("port", 8001))
     if not 1 <= admin_port <= 65535:
         raise ConfigError(f"[admin].port 必须在 1~65535 之间，当前是 {admin_port}")
+
+    # [sync] 是可选段：全局默认的抓取周期和禁止时段
+    sync_raw = raw.get("sync", {})
+    if not isinstance(sync_raw, dict):
+        raise ConfigError("[sync] 必须是配置段")
+    default_interval = int(sync_raw.get("default_interval_minutes", 360))
+    if not 60 <= default_interval <= 10080:
+        raise ConfigError("[sync].default_interval_minutes 必须在 60~10080 之间")
+    quiet_hours = str(sync_raw.get("quiet_hours", "")).strip()
+    if quiet_hours and not _valid_quiet(quiet_hours):
+        raise ConfigError(
+            "[sync].quiet_hours 格式应为 HH:MM-HH:MM，例如 23:00-07:00"
+        )
 
     return AppConfig(
         server=ServerConfig(
@@ -426,6 +466,7 @@ def load_config(path: str | Path | None = None) -> AppConfig:
             enabled=hdusite_enabled,
             college=hdusite_college,
             colleges=hdusite_colleges,
+            all_colleges=hdusite_all_colleges,
             interval_seconds=hdusite_interval,
         ),
         paths=PathsConfig(
@@ -436,5 +477,9 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         ),
         admin=AdminConfig(
             enabled=admin_enabled, host=admin_host, port=admin_port
+        ),
+        sync=SyncDefaultsConfig(
+            default_interval_minutes=default_interval,
+            quiet_hours=quiet_hours,
         ),
     )

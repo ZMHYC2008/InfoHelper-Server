@@ -156,13 +156,13 @@ def _resolve_account(
     if not account:
         raise ApiError(400, "bad_request", "account 不能为空")
 
-    row = find_account(conn, channel, account)
+    row = find_account(conn, account)
     if row is not None:
-        if not row["active"]:
+        if row["channel"] != channel:
             raise ApiError(
                 404,
                 "account_not_registered",
-                f"公众号「{account}」已删除；请重新添加（浏览器端或 POST /v1/accounts）",
+                f"账号「{account}」不属于渠道 {channel}",
             )
         return row
 
@@ -183,22 +183,17 @@ def _resolve_account(
     )
 
 
-def _account_payload(row: sqlite3.Row) -> dict[str, Any]:
-    return {
-        "channel": row["channel"],
-        "key": row["account_key"],
-        "name": row["display_name"],
-    }
+def _account_key(row: sqlite3.Row) -> str:
+    return str(row["account_key"])
 
 
 def _item_payload(row: sqlite3.Row) -> dict[str, Any]:
-    """一条事件 + 它对应的文章元数据。"""
+    """一条事件 + 它对应的文章元数据（只留唯一指向 article_key）。"""
 
     return {
         "seq": int(row["seq"]),
         "kind": row["kind"],
         "article_key": row["article_key"],
-        "review_id": row["dedupe_key"],
         "url": row["url"],
         "url_status": row["url_status"],
         "title": row["title"],
@@ -221,9 +216,7 @@ def _feed_item_payload(row: sqlite3.Row) -> dict[str, Any]:
     sort_key = row["sort_key"]
     return {
         "article_key": row["article_key"],
-        "channel": row["channel"],
-        "account_key": row["account_key"],
-        "account_name": row["account_name"],
+        "source_key": row["account_key"],
         "url": row["url"],
         "url_status": row["url_status"],
         "title": row["title"],
@@ -304,11 +297,8 @@ def build_router(config: AppConfig) -> APIRouter:
         return {
             "ok": True,
             "status": "added" if created else "exists",
-            "account": {
-                "channel": channel,
-                "key": account_key,
-                "name": display_name,
-            },
+            "account_key": account_key,
+            "name": display_name,
             "created_locally": created,
         }
 
@@ -327,7 +317,7 @@ def build_router(config: AppConfig) -> APIRouter:
         try:
             account_row = _resolve_account(conn, channel, account)
             key = str(account_row["account_key"])
-            latest_seq = max_feed_seq(conn, channel, key)
+            latest_seq = max_feed_seq(conn, key)
 
             if cursor > latest_seq:
                 raise ApiError(
@@ -337,14 +327,14 @@ def build_router(config: AppConfig) -> APIRouter:
                     "请重新调用 /v1/articles/latest",
                 )
 
-            rows = select_feed_events(conn, channel, key, cursor, limit + 1)
+            rows = select_feed_events(conn, key, cursor, limit + 1)
             has_more = len(rows) > limit
             rows = rows[:limit]
             next_cursor = int(rows[-1]["seq"]) if rows else cursor
 
             return {
                 "ok": True,
-                "account": _account_payload(account_row),
+                "account_key": key,
                 "count": len(rows),
                 "items": [_item_payload(row) for row in rows],
                 "next_cursor": next_cursor,
@@ -370,16 +360,16 @@ def build_router(config: AppConfig) -> APIRouter:
             conn.execute("BEGIN")
             account_row = _resolve_account(conn, channel, account)
             key = str(account_row["account_key"])
-            latest_seq = max_feed_seq(conn, channel, key)
+            latest_seq = max_feed_seq(conn, key)
 
-            rows = select_latest_articles(conn, channel, key, limit + 1)
+            rows = select_latest_articles(conn, key, limit + 1)
             has_older = len(rows) > limit
             if has_older:
                 rows = rows[1:]
 
             return {
                 "ok": True,
-                "account": _account_payload(account_row),
+                "account_key": key,
                 "count": len(rows),
                 "items": [_item_payload(row) for row in rows],
                 "cursor": latest_seq,
@@ -515,19 +505,18 @@ def build_router(config: AppConfig) -> APIRouter:
                 )
                 items.append(
                     {
-                        "key": row["account_key"],
+                        "account_key": row["account_key"],
                         "channel": row["channel"],
                         "kind": kind,
                         "name": row["display_name"],
                         "avatar_url": row["avatar_url"],
-                        "active": bool(row["active"]),
-                        "enabled": bool(row["enabled"]),
                         "articles": int(row["articles"]),
                         "sync_interval_minutes": int(
                             row["sync_interval_minutes"]
                         ),
-                        "last_synced_at": row["last_synced_at"],
                         "next_sync_at": row["next_sync_at"],
+                        "last_synced_at": row["last_synced_at"],
+                        "last_status": row["last_status"],
                     }
                 )
             return {
@@ -564,7 +553,7 @@ def build_router(config: AppConfig) -> APIRouter:
                             "name": dept.name,
                             "college": dept.college,
                             "is_college": dept.is_college,
-                            "active": bool(row["active"]) if row else False,
+                            "active": bool(row) if row else False,
                             "articles": int(row["articles"]) if row else 0,
                         }
                     )
@@ -592,7 +581,7 @@ def build_router(config: AppConfig) -> APIRouter:
                         "name": row["display_name"],
                         "college": None,
                         "is_college": False,
-                        "active": bool(row["active"]),
+                        "active": True,
                         "articles": 0,
                     }
                     for row in rows

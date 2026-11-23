@@ -29,10 +29,12 @@ import logging
 import threading
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from app.config import AppConfig, load_config
 from app.db import (
+    CHINA_TZ,
     connect,
     due_accounts,
     find_account,
@@ -210,7 +212,7 @@ def _write_articles(config: AppConfig, book_id: str, articles: list) -> int:
     conn = connect(config.paths.db_file)
     new_count = 0
     try:
-        if find_account(conn, "wechat", book_id) is None:
+        if find_account(conn, book_id) is None:
             upsert_account(conn, "wechat", book_id, book_id, now_iso())
         now = now_iso()
         for article in articles:
@@ -224,13 +226,12 @@ def _write_articles(config: AppConfig, book_id: str, articles: list) -> int:
                 "published_at": to_iso(article.publish_at) or now,
             }
             _, kind = upsert_article(
-                conn, "wechat", book_id, article.review_id, fields, now
+                conn, book_id, article.review_id, fields, now
             )
             if kind == "new":
                 new_count += 1
         set_setting(conn, "account_issue", "")
         set_setting(conn, "risk_pause_until", "0")
-        mark_synced(conn, "wechat", book_id)
         conn.commit()
     finally:
         conn.close()
@@ -371,6 +372,84 @@ def sync_account(
     return stats
 
 
+def _quiet_range(value: str) -> tuple[int, int] | None:
+    if not value:
+        return None
+    try:
+        start_s, end_s = value.split("-", 1)
+        sh, sm = (int(x) for x in start_s.split(":"))
+        eh, em = (int(x) for x in end_s.split(":"))
+    except (ValueError, AttributeError):
+        return None
+    return sh * 60 + sm, eh * 60 + em
+
+
+def _shift_out_of_quiet(dt: datetime, value: str) -> datetime:
+    """如果 `dt` 落在禁止时段内，顺延到时段结束（支持跨午夜）。"""
+
+    rng = _quiet_range(value)
+    if rng is None:
+        return dt
+    start, end = rng
+    minute = dt.hour * 60 + dt.minute
+    if start <= end:
+        inside = start <= minute < end
+    else:
+        inside = minute >= start or minute < end
+    if not inside:
+        return dt
+
+    target = dt.replace(
+        hour=end // 60, minute=end % 60, second=0, microsecond=0
+    )
+    if start > end and minute >= start:
+        target += timedelta(days=1)
+    return target
+
+
+def effective_interval(config: AppConfig, row) -> int:
+    value = int(row["sync_interval_minutes"] or 0)
+    return value if value > 0 else config.sync.default_interval_minutes
+
+
+def effective_quiet(config: AppConfig, row) -> str:
+    return (row["quiet_hours"] or "").strip() or config.sync.quiet_hours
+
+
+def compute_next_at(config: AppConfig, row, *, status: str) -> str:
+    """按“抓取更新机制”算出下次时间：状态 + 周期 + 禁止时段。"""
+
+    now = datetime.now(CHINA_TZ)
+    if status == "risk_control":
+        base = now + timedelta(seconds=config.wechrss.risk_pause_seconds)
+    elif status == "auth_expired":
+        base = now + timedelta(minutes=30)
+    elif status == "error":
+        base = now + timedelta(minutes=15)
+    else:
+        base = now + timedelta(minutes=effective_interval(config, row))
+    return _shift_out_of_quiet(base, effective_quiet(config, row)).isoformat(
+        timespec="seconds"
+    )
+
+
+def _mark_result(config: AppConfig, account_key: str, status: str) -> None:
+    conn = connect(config.paths.db_file)
+    try:
+        row = find_account(conn, account_key)
+        if row is None:
+            return
+        mark_synced(
+            conn,
+            account_key,
+            status=status,
+            next_sync_at=compute_next_at(config, row, status=status),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def run_once(config: AppConfig, book_ids: list[str] | None = None) -> list[SyncStats]:
     """默认同步 active 账号；共享凭证失效或触发风控时提前结束。"""
 
@@ -379,9 +458,7 @@ def run_once(config: AppConfig, book_ids: list[str] | None = None) -> list[SyncS
         conn = connect(config.paths.db_file)
         try:
             book_ids = [
-                row["account_key"]
-                for row in list_accounts(conn, "wechat")
-                if row["active"]
+                row["account_key"] for row in list_accounts(conn, "wechat")
             ]
         finally:
             conn.close()
@@ -391,6 +468,7 @@ def run_once(config: AppConfig, book_ids: list[str] | None = None) -> list[SyncS
     for book_id in book_ids:
         stats = sync_account(config, book_id, store=store)
         results.append(stats)
+        _mark_result(config, book_id, stats.status)
         logger.info("同步完成：%s", stats.summary())
         if stats.status in {"auth_expired", "risk_control", "paused"}:
             break
@@ -417,6 +495,7 @@ def run_forever(config: AppConfig) -> None:
 
             for row in due:
                 result = sync_account(config, row["account_key"])
+                _mark_result(config, row["account_key"], result.status)
                 logger.info("同步完成：%s", result.summary())
                 if result.status in {"auth_expired", "risk_control", "paused"}:
                     break
@@ -510,7 +589,9 @@ def main() -> None:
     books = [args.book] if args.book else None
     if books:
         for book in books:
-            print(sync_account(config, book, limit=args.limit).summary())
+            stats = sync_account(config, book, limit=args.limit)
+            _mark_result(config, book, stats.status)
+            print(stats.summary())
         return
 
     for stats in run_once(config):

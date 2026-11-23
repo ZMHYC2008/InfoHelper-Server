@@ -271,8 +271,8 @@ def fetch_source(
 
             exists = conn.execute(
                 "SELECT 1 FROM article "
-                "WHERE channel = ? AND account_key = ? AND dedupe_key = ?",
-                (CHANNEL, account_key, key),
+                "WHERE account_key = ? AND dedupe_key = ?",
+                (account_key, key),
             ).fetchone()
             if exists is not None:
                 stats.skipped += 1
@@ -297,7 +297,7 @@ def fetch_source(
                 "published_at": item.published_at,
             }
             _, kind = upsert_article(
-                conn, CHANNEL, account_key, key, fields, now
+                conn, account_key, key, fields, now
             )
             if kind == "new":
                 stats.new += 1

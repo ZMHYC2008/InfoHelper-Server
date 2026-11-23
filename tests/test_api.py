@@ -24,8 +24,11 @@ from app.config import (
 from app.db import (
     apply_enrichment,
     connect,
+    find_account,
     init_db,
+    mark_synced,
     now_iso,
+    set_account_meta,
     upsert_account,
     upsert_article,
 )
@@ -96,7 +99,6 @@ def seed(tmp_path: Path, config: AppConfig) -> str:
         for i in range(1, 6):
             upsert_article(
                 conn,
-                "wechat",
                 "MP_WXS_1",
                 f"review-{i}",
                 {
@@ -210,11 +212,10 @@ def test_account_can_be_resolved_by_key_or_name(tmp_path: Path) -> None:
 
     assert by_key.status_code == 200
     assert by_name.status_code == 200
-    assert by_key.json()["account"] == {
-        "channel": "wechat",
-        "key": "MP_WXS_1",
-        "name": "测试号",
-    }
+    # v3：外层只给唯一指向 account_key，不再有 account 对象
+    assert by_key.json()["account_key"] == "MP_WXS_1"
+    assert by_name.json()["account_key"] == "MP_WXS_1"
+    assert "account" not in by_key.json()
 
 
 def test_unregistered_account_returns_404(tmp_path: Path) -> None:
@@ -231,41 +232,43 @@ def test_unregistered_account_returns_404(tmp_path: Path) -> None:
     assert response.json()["error"]["code"] == "account_not_registered"
 
 
-def test_inactive_account_returns_404(tmp_path: Path) -> None:
+def test_paused_account_is_still_readable(tmp_path: Path) -> None:
+    """v3 没有 active：暂停抓取（next_sync_at 为空）不影响读接口。"""
+
     client, config = make_client(tmp_path)
     account_key = seed(tmp_path, config)
 
     conn = connect(config.paths.db_file)
     try:
-        conn.execute(
-            "UPDATE account SET active = 0 WHERE account_key = ?", (account_key,)
-        )
-        conn.commit()
+        set_account_meta(conn, account_key, clear_next=True)
+        assert find_account(conn, account_key)["next_sync_at"] is None
     finally:
         conn.close()
 
     response = client.get(
         "/v1/articles/latest",
-        params={"account": "MP_WXS_1"},
+        params={"account": account_key},
         headers={"X-API-Key": API_KEY},
     )
 
-    assert response.status_code == 404
-    assert response.json()["error"]["code"] == "account_not_registered"
+    assert response.status_code == 200
+    assert response.json()["count"] == 5
 
-    # 重新添加/启用后应恢复
+    # 重新排期后照样能读
     conn = connect(config.paths.db_file)
     try:
-        upsert_account(
-            conn, "wechat", "MP_WXS_1", "测试号", now_iso()
-        )
-        conn.commit()
-        row = conn.execute(
-            "SELECT active FROM account WHERE account_key = ?", (account_key,)
-        ).fetchone()
-        assert row["active"] == 1
+        set_account_meta(conn, account_key, next_sync_at=now_iso())
     finally:
         conn.close()
+
+    assert (
+        client.get(
+            "/v1/articles/latest",
+            params={"account": account_key},
+            headers={"X-API-Key": API_KEY},
+        ).status_code
+        == 200
+    )
 
 
 def test_ambiguous_name_returns_409(tmp_path: Path) -> None:
@@ -328,12 +331,12 @@ def test_latest_rows_and_cursor_share_snapshot(tmp_path: Path, monkeypatch) -> N
     account = seed(tmp_path, config)
     original = api.max_feed_seq
 
-    def read_and_insert(conn, channel, key):
-        cursor = original(conn, channel, key)
+    def read_and_insert(conn, key):
+        cursor = original(conn, key)
         writer = connect(config.paths.db_file)
         try:
             with writer:
-                upsert_article(writer, channel, key, "interleaved", {}, now_iso())
+                upsert_article(writer, key, "interleaved", {}, now_iso())
         finally:
             writer.close()
         return cursor
@@ -354,7 +357,7 @@ def test_latest_rows_and_cursor_share_snapshot(tmp_path: Path, monkeypatch) -> N
     )
     assert delta.status_code == 200
     assert [item["article_key"] for item in delta.json()["items"]] == [
-        f"wechat:{account}:interleaved",
+        f"{account}:interleaved",
     ]
 
 
@@ -372,9 +375,9 @@ def test_latest_returns_newest_n_in_ascending_order(tmp_path: Path) -> None:
 
     assert response.status_code == 200
     # 返回最新 2 篇（review-4、review-5），顺序仍是 seq 升序
-    assert [item["review_id"] for item in data["items"]] == [
-        "review-4",
-        "review-5",
+    assert [item["article_key"] for item in data["items"]] == [
+        "MP_WXS_1:review-4",
+        "MP_WXS_1:review-5",
     ]
     assert [item["seq"] for item in data["items"]] == [4, 5]
     assert data["cursor"] == 5
@@ -390,7 +393,7 @@ def test_latest_returns_newest_n_in_ascending_order(tmp_path: Path) -> None:
 
     assert all_response["count"] == 5
     assert all_response["has_older"] is False
-    assert all_response["items"][0]["review_id"] == "review-1"
+    assert all_response["items"][0]["article_key"] == "MP_WXS_1:review-1"
 
 
 def test_latest_empty_account(tmp_path: Path) -> None:
@@ -475,7 +478,7 @@ def test_enrichment_does_not_create_event(tmp_path: Path) -> None:
     client, config = make_client(tmp_path)
     seed(tmp_path, config)
     headers = {"X-API-Key": API_KEY}
-    article_key = "wechat:MP_WXS_1:review-5"
+    article_key = "MP_WXS_1:review-5"
 
     conn = connect(config.paths.db_file)
     try:
@@ -518,7 +521,6 @@ def test_enrichment_does_not_create_event(tmp_path: Path) -> None:
         headers=headers,
     ).json()
     assert latest["items"][0]["article_key"] == article_key
-    assert latest["items"][0]["review_id"] == "review-5"
     assert latest["items"][0]["summary"] == "补好的摘要"
     assert latest["items"][0]["kind"] == "new"
     assert latest["cursor"] == 5
@@ -542,7 +544,6 @@ def test_item_payload_shape(tmp_path: Path) -> None:
         "seq",
         "kind",
         "article_key",
-        "review_id",
         "url",
         "url_status",
         "title",
@@ -553,8 +554,7 @@ def test_item_payload_shape(tmp_path: Path) -> None:
         "first_seen_at",
         "ingested_at",
     }
-    assert item["article_key"] == "wechat:MP_WXS_1:review-5"
-    assert item["review_id"] == "review-5"
+    assert item["article_key"] == "MP_WXS_1:review-5"
     assert item["kind"] == "new"
     assert item["url"] == "https://mp.weixin.qq.com/s/5"
     assert item["url_status"] == "ready"
@@ -586,11 +586,16 @@ def test_post_account_by_book_id_creates_locally(tmp_path: Path) -> None:
     assert data["ok"] is True
     assert data["status"] == "added"
     assert data["created_locally"] is True
-    assert data["account"] == {
-        "channel": "wechat",
-        "key": "MP_WXS_9",
-        "name": "MP_WXS_9",
+    # v3：返回体拍平，不再有嵌套 account 对象
+    assert set(data) == {
+        "ok",
+        "status",
+        "account_key",
+        "name",
+        "created_locally",
     }
+    assert data["account_key"] == "MP_WXS_9"
+    assert data["name"] == "MP_WXS_9"
 
     conn = connect(config.paths.db_file)
     try:
@@ -623,7 +628,7 @@ def test_post_account_normalizes_numeric_book_id(tmp_path: Path) -> None:
         headers={"X-API-Key": API_KEY},
     ).json()
 
-    assert data["account"]["key"] == "MP_WXS_3073501248"
+    assert data["account_key"] == "MP_WXS_3073501248"
 
 
 def test_post_account_by_link_decodes_biz_without_network(
@@ -641,11 +646,8 @@ def test_post_account_by_link_decodes_biz_without_network(
 
     assert response.status_code == 200
     assert data["status"] == "added"
-    assert data["account"] == {
-        "channel": "wechat",
-        "key": "MP_WXS_3073501248",
-        "name": "MP_WXS_3073501248",
-    }
+    assert data["account_key"] == "MP_WXS_3073501248"
+    assert data["name"] == "MP_WXS_3073501248"
 
 
 def test_post_existing_account_is_idempotent(tmp_path: Path) -> None:
@@ -708,11 +710,8 @@ def test_post_account_passes_name_through(tmp_path: Path) -> None:
         headers={"X-API-Key": API_KEY},
     ).json()
 
-    assert data["account"] == {
-        "channel": "wechat",
-        "key": "MP_WXS_9",
-        "name": "指定名字",
-    }
+    assert data["account_key"] == "MP_WXS_9"
+    assert data["name"] == "指定名字"
 
 
 def test_post_account_rejects_bad_book_id(tmp_path: Path) -> None:
@@ -740,3 +739,105 @@ def test_post_account_rejects_non_wechat_link(tmp_path: Path) -> None:
 
     assert response.status_code == 400
     assert response.json()["error"]["code"] == "invalid_link"
+
+
+# ---------------------------------------------------------------------------
+# 账号清单（v3：GET /v1/accounts）
+# ---------------------------------------------------------------------------
+
+
+def test_get_accounts_lists_sources_with_schedule_fields(
+    tmp_path: Path,
+) -> None:
+    client, config = make_client(tmp_path)
+    seed(tmp_path, config)
+
+    data = client.get(
+        "/v1/accounts", headers={"X-API-Key": API_KEY}
+    ).json()
+
+    assert data["ok"] is True
+    assert data["count"] == 1
+
+    item = data["items"][0]
+    assert set(item) == {
+        "account_key",
+        "channel",
+        "kind",
+        "name",
+        "avatar_url",
+        "articles",
+        "sync_interval_minutes",
+        "next_sync_at",
+        "last_synced_at",
+        "last_status",
+    }
+    assert item["account_key"] == "MP_WXS_1"
+    assert item["channel"] == "wechat"
+    # kind 空时按渠道兜底成「公众号」
+    assert item["kind"] == "公众号"
+    assert item["name"] == "测试号"
+    assert item["articles"] == 5
+
+
+def test_get_accounts_channel_filter_and_kind_fallback(tmp_path: Path) -> None:
+    client, config = make_client(tmp_path)
+    seed(tmp_path, config)
+
+    conn = connect(config.paths.db_file)
+    try:
+        upsert_account(conn, "site", "jwc", "教务处", now_iso())
+        conn.commit()
+    finally:
+        conn.close()
+
+    headers = {"X-API-Key": API_KEY}
+    everything = client.get("/v1/accounts", headers=headers).json()
+    assert {item["account_key"] for item in everything["items"]} == {
+        "MP_WXS_1",
+        "jwc",
+    }
+
+    site = client.get(
+        "/v1/accounts", params={"channel": "site"}, headers=headers
+    ).json()
+    assert [item["account_key"] for item in site["items"]] == ["jwc"]
+    assert site["items"][0]["kind"] == "部门"
+    assert site["items"][0]["articles"] == 0
+
+    bad = client.get(
+        "/v1/accounts", params={"channel": "weibo"}, headers=headers
+    )
+    assert bad.status_code == 400
+    assert bad.json()["error"]["code"] == "unsupported_channel"
+
+
+def test_get_accounts_reflects_sync_state(tmp_path: Path) -> None:
+    """同步结果（last_status / next_sync_at）要能在清单里看到。"""
+
+    client, config = make_client(tmp_path)
+    seed(tmp_path, config)
+    next_at = "2026-11-21T00:00:00+08:00"
+
+    conn = connect(config.paths.db_file)
+    try:
+        mark_synced(
+            conn, "MP_WXS_1", status="ok", next_sync_at=next_at
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    item = client.get(
+        "/v1/accounts", headers={"X-API-Key": API_KEY}
+    ).json()["items"][0]
+
+    assert item["last_status"] == "ok"
+    assert item["next_sync_at"] == next_at
+    assert item["last_synced_at"] is not None
+
+
+def test_get_accounts_requires_api_key(tmp_path: Path) -> None:
+    client, _ = make_client(tmp_path)
+
+    assert client.get("/v1/accounts").status_code == 401

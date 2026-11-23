@@ -256,9 +256,6 @@ class Supervisor:
         从配置 `[hdusite].colleges` 读（多选）；空则用 `[hdusite].college`；
         都空表示只抓校级公共栏目。
         """
-        colleges = list(self.config.hdusite.colleges) or (
-            [self.config.hdusite.college] if self.config.hdusite.college else []
-        )
         interval = self.config.hdusite.interval_seconds
 
         if not self.config.hdusite.enabled:
@@ -282,13 +279,23 @@ class Supervisor:
             "--config",
             str(self.config_path),
         ]
-        for name in colleges:
-            cmd.extend(["--college", name])
+        if self.config.hdusite.all_colleges:
+            cmd.append("--all-colleges")
+            label = "全部 19 个学院"
+        else:
+            colleges = list(self.config.hdusite.colleges) or (
+                [self.config.hdusite.college]
+                if self.config.hdusite.college
+                else []
+            )
+            for name in colleges:
+                cmd.extend(["--college", name])
+            label = "、".join(colleges) or "(仅公共栏目)"
 
         logger.info(
             "启动官网抓取 worker：%s（学院=%s，间隔=%ds）",
             " ".join(cmd),
-            "、".join(colleges) or "(仅公共栏目)",
+            label,
             interval,
         )
 

@@ -87,6 +87,7 @@ log_dir = "logs"
 # 学校官网渠道（channel="site"）。与上面的 [site]（个人静态网站）无关。
 enabled = true
 # 用户选的学院；留空 = 只抓校级公共栏目
+all_colleges = true
 college = ""
 # 抓取间隔（秒）
 interval_seconds = 1800
@@ -97,3 +98,10 @@ interval_seconds = 1800
 enabled = true
 host = "127.0.0.1"
 port = 8001
+
+[sync]
+# 全局默认抓取周期；账号的 sync_interval_minutes=0 时继承它
+default_interval_minutes = 360
+# 全局禁止抓取时段（HH:MM-HH:MM，可跨午夜）；账号 quiet_hours 为空时继承
+# 例：quiet_hours = "23:00-07:00"
+quiet_hours = ""

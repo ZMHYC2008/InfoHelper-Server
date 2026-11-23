@@ -6,7 +6,7 @@
 - 重复同步同一批不产生事件（新契约：抓到就不更新）；
 - 账号不存在时用 book_id 占位，已存在时不覆盖展示名；
 - 风控 / 登录失效写进 `app_meta.account_issue`；
-- `run_once` 只同步 active 的微信账号。
+- `run_once` 同步全部微信账号，并把 `last_status` / `next_sync_at` 写回。
 """
 
 from __future__ import annotations
@@ -44,6 +44,7 @@ def make_config(tmp_path: Path) -> SimpleNamespace:
             sync_interval_seconds=1800,
             risk_pause_seconds=21600,
         ),
+        sync=SimpleNamespace(default_interval_minutes=360, quiet_hours=""),
     )
 
 
@@ -90,20 +91,18 @@ def seed_account(
     display_name: str = "测试号",
     *,
     channel: str = "wechat",
-    active: int = 1,
+    next_sync_at: str | None = None,
 ) -> None:
+    """v3：账号没有 active，排期看 next_sync_at（NULL = 不抓）。"""
+
     dbmod.init_db(config.paths.db_file)
     conn = dbmod.connect(config.paths.db_file)
     try:
         dbmod.upsert_account(
             conn, channel, account_key, display_name, dbmod.now_iso()
         )
-        if not active:
-            conn.execute(
-                "UPDATE account SET active = 0 "
-                "WHERE channel = ? AND account_key = ?",
-                (channel, account_key),
-            )
+        if next_sync_at is not None:
+            dbmod.set_account_meta(conn, account_key, next_sync_at=next_sync_at)
         conn.commit()
     finally:
         conn.close()
@@ -177,8 +176,8 @@ def test_sync_account_writes_articles_and_new_events(
             "published_at FROM article ORDER BY article_key"
         ).fetchall()
         assert [row["article_key"] for row in articles] == [
-            "wechat:MP_WXS_1:r1",
-            "wechat:MP_WXS_1:r2",
+            "MP_WXS_1:r1",
+            "MP_WXS_1:r2",
         ]
         assert articles[0]["title"] == "标题1"
         assert articles[0]["summary"] == "摘要1"
@@ -240,7 +239,7 @@ def test_sync_account_uses_book_id_when_account_missing(
     conn = dbmod.connect(config.paths.db_file)
     try:
         row = conn.execute(
-            "SELECT channel, account_key, display_name, active FROM account"
+            "SELECT channel, account_key, display_name FROM account"
         ).fetchone()
     finally:
         conn.close()
@@ -249,7 +248,6 @@ def test_sync_account_uses_book_id_when_account_missing(
     assert row["channel"] == "wechat"
     assert row["account_key"] == "MP_WXS_9"
     assert row["display_name"] == "MP_WXS_9"
-    assert row["active"] == 1
 
 
 def test_sync_account_keeps_existing_display_name(
@@ -476,12 +474,14 @@ def test_run_once_stops_only_on_shared_credential_problem(tmp_path, monkeypatch,
         assert account_issue(config) == status
 
 
-def test_run_once_only_syncs_active_wechat_accounts(
+def test_run_once_syncs_all_wechat_accounts(
     tmp_path: Path, monkeypatch
 ) -> None:
+    """v3：`run_once` 同步全部微信账号（到期判断在 run_forever 里做）。"""
+
     config = make_config(tmp_path)
-    seed_account(config, "MP_WXS_1", "活跃号")
-    seed_account(config, "MP_WXS_2", "停用号", active=0)
+    seed_account(config, "MP_WXS_1", "公众号A")
+    seed_account(config, "MP_WXS_2", "公众号B")
     # 官网部门不是微信渠道，不能混进来
     seed_account(config, "jwc", "教务处", channel="site")
 
@@ -489,16 +489,36 @@ def test_run_once_only_syncs_active_wechat_accounts(
 
     results = sync.run_once(config)
 
-    assert calls == ["MP_WXS_1"]
-    assert [stats.book_id for stats in results] == ["MP_WXS_1"]
-    assert results[0].status == "ok"
+    assert calls == ["MP_WXS_1", "MP_WXS_2"]
+    assert [stats.book_id for stats in results] == ["MP_WXS_1", "MP_WXS_2"]
+    assert [stats.status for stats in results] == ["ok", "ok"]
+
+
+def test_run_once_writes_schedule_state(tmp_path: Path, monkeypatch) -> None:
+    """同步结果落到 last_status / last_synced_at，并算好下一次 next_sync_at。"""
+
+    config = make_config(tmp_path)
+    seed_account(config, "MP_WXS_1", "公众号A")
+    patch_fetch(monkeypatch, [make_article("r1", "标题1")])
+
+    sync.run_once(config)
+
+    conn = dbmod.connect(config.paths.db_file)
+    try:
+        row = dbmod.find_account(conn, "MP_WXS_1")
+    finally:
+        conn.close()
+
+    assert row["last_status"] == "ok"
+    assert row["last_synced_at"] is not None
+    assert row["next_sync_at"] is not None
 
 
 def test_run_once_honours_explicit_book_ids(tmp_path: Path, monkeypatch) -> None:
     """显式给 book_ids 时不再查库，直接同步这些号。"""
 
     config = make_config(tmp_path)
-    seed_account(config, "MP_WXS_2", "停用号", active=0)
+    seed_account(config, "MP_WXS_2", "公众号B")
 
     calls = patch_fetch(monkeypatch, [])
 

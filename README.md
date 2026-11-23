@@ -121,8 +121,8 @@ curl "http://127.0.0.1/v1/posts/wechat:MP_WXS_123:MP_WXS_123_xxx" -H "X-API-Key:
 curl "http://127.0.0.1/v1/accounts" -H "X-API-Key: <key>"
 ```
 
-返回 `key / channel / kind / name / avatar_url / active / enabled / articles /
-sync_interval_minutes / last_synced_at / next_sync_at`。
+返回 `account_key / channel / kind / name / avatar_url / articles /
+sync_interval_minutes / next_sync_at / last_synced_at / last_status`。
 `avatar_url` 是相对路径（如 `/avatars/site_jwc.png`），拼 `api_base` 即可。
 
 ### 来源清单：`/v1/sources`
@@ -171,7 +171,8 @@ integration token 和后台补全字段；暂未删除的旧键会被忽略，�
 ```toml
 [hdusite]
 enabled = true
-college = ""            # 单选（兼容旧配置）；留空 = 只抓校级 3 个部门
+all_colleges = true     # 默认抓全部 19 个学院；false 时按 colleges/college
+college = ""            # 单选（兼容旧配置）；all_colleges=false 时才生效
 colleges = []           # 多选学院；非空时优先，如 ["计算机学院", "通信工程学院"]
 interval_seconds = 1800
 ```
@@ -433,7 +434,7 @@ access_token = "你的 Gitee token"
 .\.venv\Scripts\python -m pytest
 ```
 
-当前 272 个测试全部通过（2026-11-23，内化 + 控制台 + GPT 优化轮）。
+当前 285 个测试全部通过（2026-11-23，v3 数据模型 + 控制台）。
 
 ## 日志
 

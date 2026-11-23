@@ -180,7 +180,9 @@ class EnrichBatchIn(BaseModel):
 
 class AccountPatch(BaseModel):
     interval_minutes: int | None = None
-    enabled: bool | None = None
+    quiet_hours: str | None = None
+    next_sync_at: str | None = None
+    clear_next: bool = False
     kind: str | None = None
 
 
@@ -210,7 +212,6 @@ def _sync_worker(config: AppConfig, book: str | None) -> None:
                 book_ids = [
                     row["account_key"]
                     for row in list_accounts(conn, "wechat")
-                    if row["active"]
                 ]
             finally:
                 conn.close()
@@ -301,7 +302,10 @@ def create_admin_app(config: AppConfig) -> FastAPI:
             by_channel = {
                 row["channel"]: row["n"]
                 for row in conn.execute(
-                    "SELECT channel, COUNT(*) AS n FROM article GROUP BY channel"
+                    "SELECT ac.channel AS channel, COUNT(*) AS n "
+                    "FROM article a "
+                    "JOIN account ac ON ac.account_key = a.account_key "
+                    "GROUP BY ac.channel"
                 )
             }
             account_issue = get_setting(conn, "account_issue")
@@ -317,6 +321,10 @@ def create_admin_app(config: AppConfig) -> FastAPI:
             "credentials": store.status(),
             "limiter": shared_limiter(config).min_interval,
             "paused_until": pause_until(config),
+            "sync_defaults": {
+                "default_interval_minutes": config.sync.default_interval_minutes,
+                "quiet_hours": config.sync.quiet_hours,
+            },
             "admin": {
                 "host": config.admin.host,
                 "port": config.admin.port,
@@ -335,18 +343,19 @@ def create_admin_app(config: AppConfig) -> FastAPI:
         finally:
             conn.close()
 
-    @app.patch("/api/accounts/{channel}/{account_key}")
+    @app.patch("/api/accounts/{account_key}")
     def patch_account(
-        channel: str, account_key: str, body: "AccountPatch"
+        account_key: str, body: "AccountPatch"
     ) -> dict[str, Any]:
         conn = connect(config.paths.db_file)
         try:
             updated = set_account_meta(
                 conn,
-                channel,
                 account_key,
                 interval_minutes=body.interval_minutes,
-                enabled=body.enabled,
+                quiet_hours=body.quiet_hours,
+                next_sync_at=body.next_sync_at,
+                clear_next=body.clear_next,
                 kind=body.kind,
             )
             return {"ok": True, "updated": updated}
@@ -404,7 +413,7 @@ def create_admin_app(config: AppConfig) -> FastAPI:
         where = ["1 = 1"]
         params: list[Any] = []
         if channel:
-            where.append("a.channel = ?")
+            where.append("ac.channel = ?")
             params.append(channel)
         if account:
             where.append("a.account_key = ?")
@@ -424,13 +433,12 @@ def create_admin_app(config: AppConfig) -> FastAPI:
         try:
             rows = conn.execute(
                 f"""
-                SELECT a.article_key, a.channel, a.account_key, a.dedupe_key,
-                       a.url, a.url_status, a.title, a.summary,
+                SELECT a.article_key, ac.channel AS channel, a.account_key,
+                       a.dedupe_key, a.url, a.url_status, a.title, a.summary,
                        a.summary_status, a.cover_url, a.published_at,
                        ac.display_name AS account_name
                 FROM article a
-                JOIN account ac ON ac.channel = a.channel
-                    AND ac.account_key = a.account_key
+                JOIN account ac ON ac.account_key = a.account_key
                 WHERE {' AND '.join(where)}
                 ORDER BY a.published_at DESC
                 LIMIT ?
