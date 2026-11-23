@@ -26,38 +26,14 @@ path = "endpoint.json"
 access_token = "REPLACE_ME"
 
 [wechrss]
-# wechrss 根目录和它自己的 Python（桥接脚本要用它的 venv）
-root = "E:\\my_project\\InfoHelper\\local-server\\external\\wechrss"
-python = "E:\\my_project\\InfoHelper\\local-server\\external\\wechrss\\.venv\\Scripts\\python.exe"
-db = "E:\\my_project\\InfoHelper\\local-server\\external\\wechrss\\data\\wechat_mp.db"
-credentials = "data\\credentials.json"
-
-# wechrss Web 服务监听地址（只在本机）
-host = "127.0.0.1"
-port = 8080
-web_app = "web_app.py"
-
-# true：没在运行时由我们启动；已经在运行时复用；退出只停我们自己启动的
-manage = true
-
-# integration API token；supervisor 启动 wechrss 时通过环境变量注入
-integration_token = "REPLACE_ME"
-
-# 插件宿主入口（相对 [wechrss].root）；回滚时可改回 web_app.py
-plugin_entry = "plugin_host.py"
-
-# WeRead 请求最小间隔（秒）；下限 2 秒（防封号），控制台可调
-request_interval_seconds = 2.0
-
-# 我们的入库轮询间隔（秒）
+# 微信读书凭证；相对路径从项目根目录解析
+credentials = "data/credentials.json"
+# 微信同步间隔（秒）
 ingest_interval_seconds = 30
-
-# 摘要补全间隔（秒/篇）；0 表示不启动后台补全
-summary_interval_seconds = 30
-
-# URL 补全限速
-url_backfill_interval_seconds = 3
-url_backfill_per_hour = 30
+# 单进程 WeRead 请求最小间隔（秒），不得小于 2
+request_interval_seconds = 2.0
+# 单次 HTTP 超时（秒）
+timeout_seconds = 20.0
 
 [seal]
 # 与客户端硬编码的口令一致

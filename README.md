@@ -149,6 +149,10 @@ curl "http://127.0.0.1/v1/sources?channel=site" -H "X-API-Key: <key>"
   风控不会自动重试、不会换号。
 - 摘要/封面缺失不自动补；控制台将提供单条「补全」按钮。
 
+`[wechrss]` 保留原段名，只读取 `credentials`、`ingest_interval_seconds`、
+`request_interval_seconds`、`timeout_seconds`。更新时可直接删除旧的外部进程、
+integration token 和后台补全字段；暂未删除的旧键会被忽略，不再要求填写或校验。
+
 ## 学校官网渠道（channel=site）
 
 杭电官网（含学院站）全部是博达 Webplus，一个适配器吃下所有站点。细节见

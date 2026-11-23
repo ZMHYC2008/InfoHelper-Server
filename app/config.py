@@ -52,21 +52,8 @@ class GiteeConfig:
 
 @dataclass(frozen=True)
 class WechrssConfig:
-    root: Path
-    python: str
-    db: Path
     credentials: Path
-    host: str
-    port: int
-    web_app: str
-    manage: bool
-    integration_token: str
     ingest_interval_seconds: int
-    summary_interval_seconds: int
-    url_backfill_interval_seconds: int
-    url_backfill_per_hour: int
-    # 插件宿主入口（相对 root）。web_app 是回滚用的原入口。
-    plugin_entry: str = "plugin_host.py"
     # WeRead 请求最小间隔（秒）。下限 2 秒是防封号底线。
     request_interval_seconds: float = 2.0
     # 单次 HTTP 超时（秒）
@@ -316,37 +303,6 @@ def load_config(path: str | Path | None = None) -> AppConfig:
     if ingest_interval < 5:
         raise ConfigError("[wechrss].ingest_interval_seconds 不能小于 5 秒")
 
-    wechrss_port = _require(wechrss_raw, "wechrss", "port", int)
-    if not 1 <= wechrss_port <= 65535:
-        raise ConfigError(
-            f"[wechrss].port 必须在 1~65535 之间，当前是 {wechrss_port}"
-        )
-
-    integration_token = _require(wechrss_raw, "wechrss", "integration_token", str)
-    _check_secret(integration_token, "[wechrss].integration_token")
-
-    summary_interval = _require(
-        wechrss_raw, "wechrss", "summary_interval_seconds", int
-    )
-    if summary_interval < 0:
-        raise ConfigError("[wechrss].summary_interval_seconds 不能为负数")
-
-    backfill_interval = _require(
-        wechrss_raw, "wechrss", "url_backfill_interval_seconds", int
-    )
-    if backfill_interval < 1:
-        raise ConfigError("[wechrss].url_backfill_interval_seconds 不能小于 1 秒")
-
-    backfill_per_hour = _require(
-        wechrss_raw, "wechrss", "url_backfill_per_hour", int
-    )
-    if backfill_per_hour < 1:
-        raise ConfigError("[wechrss].url_backfill_per_hour 必须大于 0")
-
-    # 插件化：入口文件与限速下限（老配置没有这两项也能启动）
-    plugin_entry = str(wechrss_raw.get("plugin_entry", "plugin_host.py")).strip()
-    if not plugin_entry:
-        plugin_entry = "plugin_host.py"
     request_interval = float(wechrss_raw.get("request_interval_seconds", 2.0))
     if request_interval < 2.0:
         raise ConfigError(
@@ -413,24 +369,10 @@ def load_config(path: str | Path | None = None) -> AppConfig:
             access_token=gitee_raw.get("access_token", ""),
         ),
         wechrss=WechrssConfig(
-            root=_resolve_path(_require(wechrss_raw, "wechrss", "root", str)),
-            python=str(
-                _resolve_path(_require(wechrss_raw, "wechrss", "python", str))
-            ),
-            db=_resolve_path(_require(wechrss_raw, "wechrss", "db", str)),
             credentials=_resolve_path(
                 _require(wechrss_raw, "wechrss", "credentials", str)
             ),
-            host=_require(wechrss_raw, "wechrss", "host", str),
-            port=wechrss_port,
-            web_app=_require(wechrss_raw, "wechrss", "web_app", str),
-            manage=_require(wechrss_raw, "wechrss", "manage", bool),
-            integration_token=integration_token,
             ingest_interval_seconds=ingest_interval,
-            summary_interval_seconds=summary_interval,
-            url_backfill_interval_seconds=backfill_interval,
-            url_backfill_per_hour=backfill_per_hour,
-            plugin_entry=plugin_entry,
             request_interval_seconds=request_interval,
             timeout_seconds=timeout_seconds,
         ),

@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from app.config import ConfigError, load_config
+from app.config import PROJECT_ROOT, ConfigError, load_config
 
 BASE_TEMPLATE = """
 [server]
@@ -28,19 +28,10 @@ path = "endpoint.json"
 access_token = "token"
 
 [wechrss]
-root = "E:/wechrss"
-python = "E:/wechrss/.venv/Scripts/python.exe"
-db = "E:/wechrss/data/wechat_mp.db"
-credentials = "E:/wechrss/data/credentials.json"
-host = "127.0.0.1"
-port = 8080
-web_app = "web_app.py"
-manage = true
-integration_token = "test-token"
+credentials = "data/credentials.json"
 ingest_interval_seconds = 30
-summary_interval_seconds = 30
-url_backfill_interval_seconds = 3
-url_backfill_per_hour = 30
+request_interval_seconds = 3.5
+timeout_seconds = 25
 
 [seal]
 passphrase = "passphrase123"
@@ -96,12 +87,10 @@ def test_load_ok(tmp_path: Path) -> None:
     assert config.seal.passphrase == "passphrase123"
     assert config.client.api_key == "key123"
     assert config.client.service_id == "sid"
-    assert config.wechrss.url_backfill_interval_seconds == 3
-    assert config.wechrss.url_backfill_per_hour == 30
-    assert config.wechrss.port == 8080
-    assert config.wechrss.manage is True
-    assert config.wechrss.integration_token == "test-token"
-    assert config.wechrss.summary_interval_seconds == 30
+    assert config.wechrss.credentials == (PROJECT_ROOT / "data/credentials.json").resolve()
+    assert config.wechrss.ingest_interval_seconds == 30
+    assert config.wechrss.request_interval_seconds == 3.5
+    assert config.wechrss.timeout_seconds == 25
     assert config.security.enabled is True
     assert config.security.requests_per_minute == 120
     assert config.security.account_requests_per_minute == 10
@@ -110,6 +99,14 @@ def test_load_ok(tmp_path: Path) -> None:
     assert config.site.enabled is False
     assert config.paths.state_file == (tmp_path / "data" / "state.json").resolve()
     assert config.paths.db_file == (tmp_path / "data" / "info.db").resolve()
+
+
+def test_legacy_wechrss_keys_are_ignored(tmp_path: Path) -> None:
+    path = write_config(tmp_path, **{
+        "[wechrss]": '[wechrss]\nenabled = false\nport = 0\nintegration_token = "REPLACE_ME"',
+    })
+    config = load_config(path)
+    assert config.wechrss == load_config(write_config(tmp_path)).wechrss
 
 
 def test_missing_file_raises(tmp_path: Path) -> None:
