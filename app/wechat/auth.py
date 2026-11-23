@@ -183,12 +183,15 @@ class WeReadAuthClient:
         params: dict[str, Any] = {"f": "json", "uuid": uuid}
         if last is not None:
             params["last"] = str(last)
-        response = self.session.get(
-            "https://long.open.weixin.qq.com/connect/l/qrconnect",
-            params=params,
-            headers={"User-Agent": "Mozilla/5.0"},
-            timeout=timeout or min(self.timeout, 25.0),
-        )
+        try:
+            response = self.session.get(
+                "https://long.open.weixin.qq.com/connect/l/qrconnect",
+                params=params,
+                headers={"User-Agent": "Mozilla/5.0"},
+                timeout=timeout or min(self.timeout, 25.0),
+            )
+        except requests.RequestException as exc:
+            raise FetcherError(f"微信扫码状态请求失败：{type(exc).__name__}") from exc
         response.raise_for_status()
         payload = self._json_response(response, "微信扫码状态")
         try:
@@ -232,14 +235,17 @@ class WeReadAuthClient:
         }
         headers = dict(VERSION_HEADERS)
         headers["Content-Type"] = "application/json; charset=UTF-8"
-        response = self.session.post(
-            f"{WEREAD_BASE}/login",
-            headers=headers,
-            data=json.dumps(
-                body, separators=(",", ":"), ensure_ascii=False
-            ).encode("utf-8"),
-            timeout=self.timeout,
-        )
+        try:
+            response = self.session.post(
+                f"{WEREAD_BASE}/login",
+                headers=headers,
+                data=json.dumps(
+                    body, separators=(",", ":"), ensure_ascii=False
+                ).encode("utf-8"),
+                timeout=self.timeout,
+            )
+        except requests.RequestException as exc:
+            raise FetcherError(f"微信扫码登录请求失败：{type(exc).__name__}") from exc
         payload = self._json_response(response, "微信读书扫码登录")
         code, msg = self._payload_error(payload)
         access_token = str(payload.get("accessToken") or "")

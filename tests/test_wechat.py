@@ -7,9 +7,11 @@
 from __future__ import annotations
 
 import base64
+import requests
 
 import pytest
 
+from app.wechat.auth import WeReadAuthClient
 from app.wechat.client import (
     article_url_from_mpinfo,
     normalize_wechat_url,
@@ -19,6 +21,9 @@ from app.wechat.errors import (
     AuthExpiredError,
     FetcherError,
     RiskControlError,
+    WeReadAuthError,
+    QRExpiredError,
+    QRDeclinedError,
 )
 from app.wechat.identity import (
     ArticleIdentityError,
@@ -30,6 +35,100 @@ from app.wechat.identity import (
 BIZ = base64.b64encode(b"3073501248").decode("ascii")
 BIZ_BID = "3073501248"
 LONG_URL = f"https://mp.weixin.qq.com/s?__biz={BIZ}&mid=1&idx=1&sn=abc"
+
+
+class FakeResponse:
+    def __init__(self, payload=None, status_code=200):
+        self._payload = payload or {}
+        self.status_code = status_code
+        self.ok = status_code < 400
+        self.text = ""
+
+    def json(self):
+        return self._payload
+
+    def raise_for_status(self):
+        if not self.ok:
+            raise requests.HTTPError(f"HTTP {self.status_code}")
+
+
+class FakeSession:
+    def __init__(self, *, get=None, post=None):
+        self.get_response = get
+        self.post_response = post
+
+    def get(self, *args, **kwargs):
+        if isinstance(self.get_response, Exception):
+            raise self.get_response
+        return self.get_response
+
+    def post(self, *args, **kwargs):
+        if isinstance(self.post_response, Exception):
+            raise self.post_response
+        return self.post_response
+
+
+@pytest.mark.parametrize("code, expected", [
+    (402, QRExpiredError), (403, QRDeclinedError),
+    (404, None), (408, None),
+])
+def test_poll_qr_once_business_codes(code, expected):
+    from app.wechat.errors import QRDeclinedError, QRExpiredError
+    client = WeReadAuthClient(session=FakeSession(get=FakeResponse({"wx_errcode": code})))
+    if expected:
+        with pytest.raises(expected):
+            client.poll_qr_once("uuid")
+    else:
+        result = client.poll_qr_once("uuid")
+        assert result.status in {"scanned", "waiting"}
+
+
+def test_poll_qr_once_confirmed_code():
+    client = WeReadAuthClient(session=FakeSession(get=FakeResponse({"wx_errcode": 405, "wx_code": "login-code"})))
+    result = client.poll_qr_once("uuid")
+    assert result.status == "confirmed"
+    assert result.errcode == 405
+    assert result.wx_code == "login-code"
+
+
+def test_poll_qr_once_network_error_maps_to_fetcher_error():
+    client = WeReadAuthClient(session=FakeSession(get=requests.Timeout()))
+    with pytest.raises(FetcherError, match="Timeout"):
+        client.poll_qr_once("uuid")
+
+
+def test_exchange_qr_success_and_missing_token():
+    payload = {"vid": "1", "accessToken": "access", "refreshToken": "refresh"}
+    client = WeReadAuthClient(session=FakeSession(post=FakeResponse(payload)))
+    assert client.exchange_qr("code", device_id="device").vid == "1"
+    bad = WeReadAuthClient(session=FakeSession(post=FakeResponse({"vid": "1"})))
+    with pytest.raises(WeReadAuthError):
+        bad.exchange_qr("code", device_id="device")
+
+
+def test_exchange_qr_network_error_maps_to_fetcher_error():
+    client = WeReadAuthClient(session=FakeSession(post=requests.ConnectionError()))
+    with pytest.raises(FetcherError, match="ConnectionError"):
+        client.exchange_qr("code", device_id="device")
+
+
+@pytest.mark.parametrize("html, method", [
+    (f'<script>window.biz="{BIZ}"</script>', "html-biz"),
+    (f'<script>var msg_link="{LONG_URL}";</script>', "html-msg-link"),
+    (f'<meta property="og:url" content="{LONG_URL}">', "html-canonical"),
+    (f'<link rel="canonical" href="{LONG_URL}">', "html-canonical"),
+])
+def test_extract_identity_html_sources(html, method):
+    from app.wechat.identity import extract_identity_from_html
+    result = extract_identity_from_html(html, "https://mp.weixin.qq.com/s/short")
+    assert result is not None
+    assert result.bid == BIZ_BID
+    assert result.method == method
+
+
+def test_extract_identity_html_without_biz_returns_none():
+    from app.wechat.identity import extract_identity_from_html
+    assert extract_identity_from_html("<html><title>无身份</title></html>", "https://mp.weixin.qq.com/s/x") is None
 
 
 # ------------------------------------------------------------ URL 归一化
