@@ -34,10 +34,12 @@ from pathlib import Path
 from app.config import AppConfig, load_config
 from app.db import (
     connect,
+    due_accounts,
     find_account,
     get_setting,
     init_db,
     list_accounts,
+    mark_synced,
     now_iso,
     set_setting,
     to_iso,
@@ -116,17 +118,21 @@ def resume(config: AppConfig) -> None:
 
 
 def _paused_stats(config: AppConfig, book_id: str) -> SyncStats | None:
+    """只要 `risk_pause_until` 非 0 就暂停——到期也不自动探测，等人工 resume。"""
+
     until = pause_until(config)
-    if until <= int(time.time()):
+    if until == 0:
         return None
-    return SyncStats(
-        book_id=book_id,
-        status="paused",
-        message=(
-            "风控暂停到 "
-            + time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(until))
-        ),
-    )
+    if until > int(time.time()):
+        message = "风控暂停到 " + time.strftime(
+            "%Y-%m-%d %H:%M:%S", time.localtime(until)
+        )
+    else:
+        message = (
+            "风控暂停已到预计时间；确认上游恢复后执行 `--resume`"
+            "（不做主动探测）"
+        )
+    return SyncStats(book_id=book_id, status="paused", message=message)
 
 
 @dataclass
@@ -224,6 +230,7 @@ def _write_articles(config: AppConfig, book_id: str, articles: list) -> int:
                 new_count += 1
         set_setting(conn, "account_issue", "")
         set_setting(conn, "risk_pause_until", "0")
+        mark_synced(conn, "wechat", book_id)
         conn.commit()
     finally:
         conn.close()
@@ -391,24 +398,33 @@ def run_once(config: AppConfig, book_ids: list[str] | None = None) -> list[SyncS
 
 
 def run_forever(config: AppConfig) -> None:
-    """低频轮询：成功时每 sync_interval_seconds 一轮；风控时整段暂停。"""
+    """每 60 秒做一次**本地**到期检查；只有到期的号才发出站请求。
 
-    interval = config.wechrss.sync_interval_seconds
+    风控门闩非 0 时整段不探测，等人工 `--resume`。
+    """
+
     while True:
         try:
-            results = run_once(config)
-            if any(
-                r.status in {"auth_expired", "risk_control", "paused"}
-                for r in results
-            ):
-                pause = config.wechrss.risk_pause_seconds
-                logger.warning("风控/登录异常，暂停 %d 秒", pause)
-                time.sleep(pause)
+            if pause_until(config) != 0:
+                time.sleep(3600)
                 continue
-            time.sleep(interval)
+
+            conn = connect(config.paths.db_file)
+            try:
+                due = due_accounts(conn)
+            finally:
+                conn.close()
+
+            for row in due:
+                result = sync_account(config, row["account_key"])
+                logger.info("同步完成：%s", result.summary())
+                if result.status in {"auth_expired", "risk_control", "paused"}:
+                    break
+
+            time.sleep(60)
         except Exception as exc:  # noqa: BLE001
-            logger.error("同步失败：%s；%d 秒后重试", exc, min(interval, 300))
-            time.sleep(min(interval, 300))
+            logger.error("同步失败：%s；300 秒后重试", exc)
+            time.sleep(300)
 
 
 def run_login(config: AppConfig) -> int:

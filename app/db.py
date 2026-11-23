@@ -38,8 +38,18 @@ CREATE TABLE IF NOT EXISTS account (
     channel       TEXT NOT NULL,
     account_key   TEXT NOT NULL,
     display_name  TEXT NOT NULL,
-    -- 1=wechrss 里仍存在（包括被禁用）；0=已删除
+    -- 1=仍存在（包括被禁用）；0=已删除
     active        INTEGER NOT NULL DEFAULT 1,
+    -- 1=参与抓取；0=保留但暂停
+    enabled       INTEGER NOT NULL DEFAULT 1,
+    -- 展示类型：公众号 / 部门 / 学院
+    kind          TEXT NOT NULL DEFAULT '',
+    -- 头像：本地相对路径（/avatars/...）或原始 URL
+    avatar_url    TEXT,
+    -- 每账号拉取周期（分钟）；wechrss 默认 360
+    sync_interval_minutes INTEGER NOT NULL DEFAULT 360,
+    last_synced_at TEXT,
+    next_sync_at  TEXT,
     created_at    TEXT NOT NULL,
     PRIMARY KEY (channel, account_key)
 );
@@ -140,6 +150,36 @@ def init_db(path: Path) -> None:
     with connect(path) as conn:
         _migrate_legacy(conn)
         conn.executescript(SCHEMA)
+        # 已存在的库补列（幂等）
+        _ensure_column(conn, "article", "summary_status", "TEXT NOT NULL DEFAULT 'pending'")
+        _ensure_column(conn, "article", "summary_checked_at", "TEXT")
+        _ensure_column(conn, "account", "active", "INTEGER NOT NULL DEFAULT 1")
+        _ensure_column(conn, "account", "enabled", "INTEGER NOT NULL DEFAULT 1")
+        _ensure_column(conn, "account", "kind", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "account", "avatar_url", "TEXT")
+        _ensure_column(
+            conn,
+            "account",
+            "sync_interval_minutes",
+            "INTEGER NOT NULL DEFAULT 360",
+        )
+        _ensure_column(conn, "account", "last_synced_at", "TEXT")
+        _ensure_column(conn, "account", "next_sync_at", "TEXT")
+
+
+def _ensure_column(
+    conn: sqlite3.Connection,
+    table: str,
+    column: str,
+    definition: str,
+) -> None:
+    """幂等地给已存在的表补列。"""
+
+    columns = {
+        row["name"] for row in conn.execute(f"PRAGMA table_info({table})")
+    }
+    if column not in columns:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
 
 def _migrate_legacy(conn: sqlite3.Connection) -> None:
@@ -284,6 +324,109 @@ def _insert_feed(
         "INSERT INTO feed (article_key, kind, created_at) VALUES (?, ?, ?)",
         (key, kind, now),
     )
+
+
+def set_account_meta(
+    conn: sqlite3.Connection,
+    channel: str,
+    account_key: str,
+    *,
+    interval_minutes: int | None = None,
+    enabled: bool | None = None,
+    kind: str | None = None,
+    avatar_url: str | None = None,
+) -> bool:
+    """更新账号的展示/调度属性（控制台用）。"""
+
+    fields: list[str] = []
+    params: list[Any] = []
+    if interval_minutes is not None:
+        fields.append("sync_interval_minutes = ?")
+        params.append(max(60, min(int(interval_minutes), 10080)))
+    if enabled is not None:
+        fields.append("enabled = ?")
+        params.append(1 if enabled else 0)
+    if kind is not None:
+        fields.append("kind = ?")
+        params.append(kind)
+    if avatar_url is not None:
+        fields.append("avatar_url = ?")
+        params.append(avatar_url)
+    if not fields:
+        return False
+    params.extend([channel, account_key])
+    cursor = conn.execute(
+        f"UPDATE account SET {', '.join(fields)} "
+        "WHERE channel = ? AND account_key = ?",
+        params,
+    )
+    conn.commit()
+    return cursor.rowcount > 0
+
+
+def mark_synced(
+    conn: sqlite3.Connection,
+    channel: str,
+    account_key: str,
+    *,
+    interval_minutes: int | None = None,
+) -> None:
+    """同步成功后更新 last_synced_at / next_sync_at。"""
+
+    row = conn.execute(
+        "SELECT sync_interval_minutes FROM account "
+        "WHERE channel = ? AND account_key = ?",
+        (channel, account_key),
+    ).fetchone()
+    interval = (
+        interval_minutes
+        if interval_minutes is not None
+        else (int(row["sync_interval_minutes"]) if row else 360)
+    )
+    interval = max(60, min(int(interval), 10080))
+    now = now_iso()
+    next_at = (
+        datetime.now(CHINA_TZ) + timedelta(minutes=interval)
+    ).isoformat(timespec="seconds")
+    conn.execute(
+        "UPDATE account SET last_synced_at = ?, next_sync_at = ? "
+        "WHERE channel = ? AND account_key = ?",
+        (now, next_at, channel, account_key),
+    )
+
+
+def due_accounts(
+    conn: sqlite3.Connection, now: str | None = None
+) -> list[sqlite3.Row]:
+    """到期的微信账号（本地判断，不发请求）。"""
+
+    now = now or now_iso()
+    return conn.execute(
+        "SELECT * FROM account "
+        "WHERE channel = 'wechat' AND active = 1 AND enabled = 1 "
+        "AND (next_sync_at IS NULL OR next_sync_at <= ?) "
+        "ORDER BY next_sync_at",
+        (now,),
+    ).fetchall()
+
+
+def list_accounts_with_counts(
+    conn: sqlite3.Connection, channel: str | None = None
+) -> list[sqlite3.Row]:
+    where = "WHERE ac.channel = ?" if channel else ""
+    params: tuple[Any, ...] = (channel,) if channel else ()
+    return conn.execute(
+        f"""
+        SELECT ac.*,
+               (SELECT COUNT(*) FROM article a
+                WHERE a.channel = ac.channel
+                  AND a.account_key = ac.account_key) AS articles
+        FROM account ac
+        {where}
+        ORDER BY ac.channel, ac.display_name
+        """,
+        params,
+    ).fetchall()
 
 
 def upsert_article(

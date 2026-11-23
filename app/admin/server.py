@@ -32,7 +32,9 @@ from app.db import (
     get_article,
     get_setting,
     init_db,
+    list_accounts_with_counts,
     now_iso,
+    set_account_meta,
     upsert_account,
 )
 from app.sync import pause_until, resume, run_once, shared_limiter
@@ -175,6 +177,12 @@ class EnrichBatchIn(BaseModel):
     keys: list[str] = []
 
 
+class AccountPatch(BaseModel):
+    interval_minutes: int | None = None
+    enabled: bool | None = None
+    kind: str | None = None
+
+
 def _sync_worker(config: AppConfig, book: str | None) -> None:
     """后台同步：逐号推进，遇到登录/风控提前结束。"""
 
@@ -310,14 +318,26 @@ def create_admin_app(config: AppConfig) -> FastAPI:
     def accounts() -> dict[str, Any]:
         conn = connect(config.paths.db_file)
         try:
-            rows = conn.execute(
-                "SELECT ac.channel, ac.account_key, ac.display_name, ac.active, "
-                "(SELECT COUNT(*) FROM article a "
-                " WHERE a.channel = ac.channel AND a.account_key = ac.account_key) "
-                " AS articles "
-                "FROM account ac ORDER BY ac.channel, ac.display_name"
-            ).fetchall()
+            rows = list_accounts_with_counts(conn)
             return {"ok": True, "items": [dict(r) for r in rows]}
+        finally:
+            conn.close()
+
+    @app.patch("/api/accounts/{channel}/{account_key}")
+    def patch_account(
+        channel: str, account_key: str, body: "AccountPatch"
+    ) -> dict[str, Any]:
+        conn = connect(config.paths.db_file)
+        try:
+            updated = set_account_meta(
+                conn,
+                channel,
+                account_key,
+                interval_minutes=body.interval_minutes,
+                enabled=body.enabled,
+                kind=body.kind,
+            )
+            return {"ok": True, "updated": updated}
         finally:
             conn.close()
 

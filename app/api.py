@@ -36,6 +36,7 @@ from app.db import (
     find_account,
     find_accounts_by_name,
     get_article,
+    list_accounts_with_counts,
     max_feed_seq,
     now_iso,
     select_feed_events,
@@ -486,6 +487,55 @@ def build_router(config: AppConfig) -> APIRouter:
             if row is None:
                 raise ApiError(404, "not_found", "没有这篇文章")
             return {"ok": True, "post": post_payload(row)}
+        finally:
+            conn.close()
+
+    @router.get("/v1/accounts", dependencies=[auth])
+    def list_accounts_api(
+        channel: str | None = Query(
+            None, description="wechat / site；不传表示全部"
+        ),
+    ) -> dict[str, Any]:
+        """账号清单：客户端渲染"有哪些来源、叫什么、图标是什么"。
+
+        比 `/v1/sources` 更完整：包含头像、启用状态、每号同步周期和最近同步时间。
+        `/v1/sources` 仍保留给"官网学院选择"场景。
+        """
+
+        if channel is not None:
+            channel = _check_channel(channel)
+
+        conn = connect(config.paths.db_file)
+        try:
+            rows = list_accounts_with_counts(conn, channel)
+            items = []
+            for row in rows:
+                kind = row["kind"] or (
+                    "公众号" if row["channel"] == "wechat" else "部门"
+                )
+                items.append(
+                    {
+                        "key": row["account_key"],
+                        "channel": row["channel"],
+                        "kind": kind,
+                        "name": row["display_name"],
+                        "avatar_url": row["avatar_url"],
+                        "active": bool(row["active"]),
+                        "enabled": bool(row["enabled"]),
+                        "articles": int(row["articles"]),
+                        "sync_interval_minutes": int(
+                            row["sync_interval_minutes"]
+                        ),
+                        "last_synced_at": row["last_synced_at"],
+                        "next_sync_at": row["next_sync_at"],
+                    }
+                )
+            return {
+                "ok": True,
+                "channel": channel,
+                "count": len(items),
+                "items": items,
+            }
         finally:
             conn.close()
 
