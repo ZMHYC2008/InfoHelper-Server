@@ -296,6 +296,19 @@ def test_make_summary_compresses_before_truncating():
     assert "  " not in s
 
 
+def test_make_summary_prefers_punctuation_boundary():
+    text = "这是一个很长的通知，报名时间截止到本周五。后续内容" + "字" * 100
+    result = boda.make_summary(text, limit=20)
+    assert result == "这是一个很长的通知，"
+
+
+def test_make_summary_does_not_split_english_word():
+    text = "请登录 https://example.com/very-long-path/path 继续查看" + "字" * 50
+    result = boda.make_summary(text, limit=30)
+    assert result is not None
+    assert not (result and result[-1].isascii() and result[-1].isalnum())
+
+
 def test_make_summary_short_text_unchanged():
     assert boda.make_summary("短文本") == "短文本"
 

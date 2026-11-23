@@ -413,8 +413,22 @@ def make_summary(text: str, limit: int = SUMMARY_LIMIT) -> str | None:
         return None
     if len(t) <= limit:
         return t
-    # rstrip：避免正好切在空格上，结果末尾带一个空格
-    return t[:limit].rstrip()
+    # 优先在自然边界断开：标点保留在摘要末尾，英文单词不从中间切开。
+    head = t[:limit]
+    boundary = max(
+        (index + 1 for index, char in enumerate(head)
+         if char.isspace() or char in "，。；！？：、,.!?;:"),
+        default=0,
+    )
+    if boundary:
+        return head[:boundary].rstrip()
+    if limit < len(t) and limit > 0:
+        # ASCII 字母/数字之间视为英文单词，回退到前一个空格。
+        if t[limit - 1].isascii() and t[limit - 1].isalnum() and t[limit].isascii() and t[limit].isalnum():
+            space = head.rfind(" ")
+            if space > 0:
+                return head[:space].rstrip()
+    return head.rstrip()
 
 
 def attachment_names(attachments: list[str]) -> str:
