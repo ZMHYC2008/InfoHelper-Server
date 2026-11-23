@@ -10,32 +10,39 @@
   下载到 `data/avatars/site_<account_key>.<ext>`，并把
   `account.avatar_url` 写成 `/avatars/site_<account_key>.<ext>`。
 
-- **微信账号**（`channel="wechat"`）：从微信读书 `/book/info` 找公众号头像
-  （找不到就退回 `/mp/chapters` 首篇的 `mpInfo.avatar`，再退到文章页的
-  `profile_avatar`），下载到 `data/avatars/wechat_<account_key>.<ext>`。
+- **微信账号**（`channel="wechat"`）：从**公众号文章页 HTML**里取头像。
+  对每个账号取库里最新一篇 `url_status="ready"` 且有 `url` 的文章，
+  用浏览器 UA + `Referer: https://mp.weixin.qq.com/` GET 页面，
+  解析 `img.profile_avatar`、`img.round_head_img`、`#js_name` 附近、
+  `rich_media_meta` 区域的头像 `<img>`（兼容 `data-src`）。
+  下载到 `data/avatars/wechat_<account_key>.<ext>`，并把
+  `account.avatar_url` 写成 `/avatars/wechat_<account_key>.<ext>`。
 
 ## 微信风控（重要）
 
-2026-11 微信读书接口处于风控暂停期，**本脚本默认绝不请求微信**：
+2026-11 实测：对微信文章页发 GET 会被 302 到
+`/mp/wappoc_appmsgcaptcha?...` 验证页（HTTP 200，约 18 KB 的 JS 验证壳，
+没有 `js_content` / `profile_avatar`，正文里也不一定有「环境异常」文案）。
+脚本把这种页面识别为 `blocked`：只请求一次、记一次、跳过，**不重试**，
+也不会当文章解析、不换 UA 穷举、不用其他手段绕过验证。
 
-- 不带 `--wechat` 时不会 import/构造微信客户端，也不会发任何微信请求；
-- 等风控恢复后再显式运行：
+等文章页恢复直接可访问后再显式运行：
 
       .venv\\Scripts\\python.exe tools\\fetch_avatars.py --wechat
 
-如果凭证缺失、接口报风控/登录失效，脚本只打印说明并跳过，不批量重试。
+`--site` 不依赖微信，随时可跑。
 
 ## 用法
 
     .venv\\Scripts\\python.exe tools\\fetch_avatars.py --site      # 只抓官网
-    .venv\\Scripts\\python.exe tools\\fetch_avatars.py --wechat    # 只抓微信（风控恢复后）
+    .venv\\Scripts\\python.exe tools\\fetch_avatars.py --wechat    # 只抓微信（文章页可访问时）
     .venv\\Scripts\\python.exe tools\\fetch_avatars.py --site --wechat
     .venv\\Scripts\\python.exe tools\\fetch_avatars.py --site --force  # 重抓
 
 ## 幂等
 
 `avatar_url` 非空且对应本地文件存在时跳过（`--force` 覆盖）。
-favicon 请求失败只跳过该账号，不影响其余账号。
+单个账号失败或被拦截只跳过该账号，不影响其余账号。
 """
 
 from __future__ import annotations
@@ -43,8 +50,9 @@ from __future__ import annotations
 import argparse
 import re
 import sys
+from dataclasses import dataclass
+from html import unescape
 from pathlib import Path
-from typing import Any
 from urllib.parse import urljoin, urlparse
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -57,37 +65,39 @@ from bs4 import BeautifulSoup
 from app.config import DEFAULT_CONFIG_PATH, load_config
 from app.db import connect, set_account_meta
 from app.hdusite.sources import PUBLIC_SOURCES
-from app.wechat import (
-    AuthExpiredError,
-    CredentialStore,
-    FetcherError,
-    RiskControlError,
-    WeReadAuthClient,
-    WeReadMobileClient,
-)
 from app.wechat.models import BROWSER_UA
 
 # favicon 很小；超过这个大小基本是错误页/压缩包，直接放弃
 MAX_AVATAR_BYTES = 2 * 1024 * 1024
 REQUEST_TIMEOUT = 15.0
+# 微信文章页比 favicon 大，单独给 30 秒
+WECHAT_PAGE_TIMEOUT = 30.0
 AVATAR_DIR_NAME = "avatars"
 AVATAR_URL_PREFIX = f"/{AVATAR_DIR_NAME}/"
+WECHAT_REFERER = "https://mp.weixin.qq.com/"
 
-# 微信文章页被风控拦截时的特征文案（和 app/wechat/identity.py 一致）
-_BLOCK_MARKERS = ("当前环境异常", "完成验证后即可继续访问", "访问过于频繁", "操作频繁")
+# 微信文章页被风控拦截时的特征（验证页常见 HTTP 200，可能在 302 之后）。
+# 命中任意一条就记为 blocked，不再解析、不重试。
+WECHAT_BLOCK_MARKERS = (
+    "环境异常",
+    "完成验证",
+    "wappoc_appmsgcaptcha",
+    "访问过于频繁",
+    "操作频繁",
+)
 
-# 头像字段名（归一化后比较：小写、去掉下划线/连字符）。
-# `mpInfo.avatar` 是实测存在的字段（见 docs/wechrss-adapter-notes.md）。
-_AVATAR_KEYS = {
-    "avatar",
-    "avatarurl",
-    "profileavatar",
-    "profile_avatar",
-    "roundheadimg",
-    "headimg",
-    "headimgurl",
-    "head_img",
-}
+# 头像候选区域：先看明确的头像 class，再看 `#js_name` 附近，
+# 最后看 `rich_media_meta` 区域。
+WECHAT_AVATAR_SELECTORS = (
+    "img.profile_avatar",
+    "img.round_head_img",
+)
+WECHAT_META_AVATAR_SELECTORS = (
+    ".rich_media_meta_list img",
+    ".rich_media_meta img",
+)
+
+_IMG_URL_ATTRS = ("src", "data-src", "data-original", "data-lazy-src")
 
 _MAGIC_PREFIXES: tuple[tuple[bytes, str], ...] = (
     (b"\x89PNG\r\n\x1a\n", "png"),
@@ -96,6 +106,21 @@ _MAGIC_PREFIXES: tuple[tuple[bytes, str], ...] = (
     (b"GIF89a", "gif"),
     (b"\x00\x00\x01\x00", "ico"),
 )
+
+
+@dataclass(frozen=True)
+class ArticlePage:
+    """一次文章页 GET 的结果。
+
+    `status`：
+    - `ok`：页面含 `js_content`，可以解析头像；
+    - `blocked`：验证页/非文章页，跳过且不重试；
+    - `failed`：网络失败或非 200，跳过。
+    """
+
+    status: str
+    html: str = ""
+    detail: str = ""
 
 
 def _out(message: str = "") -> None:
@@ -254,7 +279,7 @@ def _update_avatar(
     path = save_avatar(avatars_dir, filename, data)
     remove_old_avatar(avatars_dir, old_url, path)
     avatar_url = AVATAR_URL_PREFIX + filename
-    set_account_meta(conn, channel, account_key, avatar_url=avatar_url)
+    set_account_meta(conn, account_key, avatar_url=avatar_url)
     return avatar_url
 
 
@@ -385,130 +410,198 @@ def fetch_site(config, conn, *, force: bool) -> tuple[int, int, int]:
 # ---------------------------------------------------------------- 微信账号
 
 
-def _normalized_key(key: Any) -> str:
-    return re.sub(r"[^a-z0-9]", "", str(key).lower())
+def latest_ready_article_url(conn, account_key: str) -> str | None:
+    """查该公众号最新一篇有 URL 且 `url_status='ready'` 的文章。"""
 
-
-def find_avatar_url(
-    value: Any, *, path: str = ""
-) -> tuple[str, str] | None:
-    """递归找头像字段，返回 (url, 字段路径)。
-
-    先扫同一层的键，再下钻子对象：微信 `/book/info` 的结构没有文档，
-    但 `mpInfo.avatar` 是实测字段，这样两种来源都能覆盖。
-    """
-
-    if isinstance(value, dict):
-        for key, child in value.items():
-            if (
-                isinstance(child, str)
-                and _normalized_key(key) in _AVATAR_KEYS
-                and _looks_like_image_url(child)
-            ):
-                return _absolute_url(child), f"{path}{key}"
-        for key, child in value.items():
-            if isinstance(child, (dict, list)):
-                found = find_avatar_url(child, path=f"{path}{key}.")
-                if found is not None:
-                    return found
-    elif isinstance(value, list):
-        for index, child in enumerate(value):
-            found = find_avatar_url(child, path=f"{path}[{index}].")
-            if found is not None:
-                return found
-    return None
-
-
-def _looks_like_image_url(value: str) -> bool:
-    candidate = value.strip()
-    if candidate.startswith("//"):
-        return True
-    return candidate.startswith(("http://", "https://"))
-
-
-def _absolute_url(value: str) -> str:
-    """协议相对地址（`//mmbiz.qpic.cn/...`）补成 https。"""
-
-    candidate = value.strip()
-    return f"https:{candidate}" if candidate.startswith("//") else candidate
-
-
-def latest_article_url(conn, account_key: str) -> str | None:
     row = conn.execute(
-        "SELECT url FROM article WHERE channel = 'wechat' AND account_key = ? "
+        "SELECT url FROM article "
+        "WHERE account_key = ? AND url_status = 'ready' "
         "AND url IS NOT NULL AND url <> '' "
-        "ORDER BY published_at DESC LIMIT 1",
+        "ORDER BY published_at DESC, article_key DESC LIMIT 1",
         (account_key,),
     ).fetchone()
     return str(row["url"]) if row else None
 
 
-def profile_avatar_from_article_page(url: str) -> str | None:
-    """兜底：从公众号文章页 HTML 里取 `profile_avatar` / `round_head_img`。"""
+def _is_captcha_url(url: object) -> bool:
+    """微信把文章页 302 到 `/mp/wappoc_appmsgcaptcha?...` 验证页。"""
+
+    text = str(url or "").lower()
+    return "wappoc_appmsgcaptcha" in text or "/mp/wappoc" in text
+
+
+def fetch_article_page(session: requests.Session, url: str) -> ArticlePage:
+    """GET 一篇文章页，并判断是不是风控验证页。
+
+    只请求一次，不重试；验证页/没有 `js_content` 一律记 blocked。
+    """
 
     try:
-        response = requests.get(
+        response = session.get(
             url,
-            timeout=REQUEST_TIMEOUT,
+            timeout=WECHAT_PAGE_TIMEOUT,
+            allow_redirects=True,
             headers={
                 "User-Agent": BROWSER_UA,
-                "Referer": "https://mp.weixin.qq.com/",
+                "Referer": WECHAT_REFERER,
                 "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language": "zh-CN,zh;q=0.9",
             },
         )
     except requests.RequestException as exc:
-        _out(f"    文章页请求失败 {type(exc).__name__}: {exc}")
-        return None
+        return ArticlePage(
+            "failed", detail=f"请求失败 {type(exc).__name__}: {exc}"
+        )
 
     if response.status_code != 200:
-        _out(f"    文章页 HTTP {response.status_code}")
-        return None
+        return ArticlePage("failed", detail=f"HTTP {response.status_code}")
+
+    # 当前实测：文章页会 302 到 wappoc_appmsgcaptcha 验证页（HTTP 200，
+    # 约 18 KB 的 JS 验证壳，正文里没有「环境异常」等中文文案）。
+    # 所以先看最终 URL 和整条重定向链。
+    hop_locations = [hop.headers.get("Location") for hop in response.history]
+    if _is_captcha_url(response.url) or any(
+        _is_captcha_url(location) for location in hop_locations
+    ):
+        return ArticlePage(
+            "blocked", detail="重定向到 wappoc_appmsgcaptcha 验证页"
+        )
+
+    # 微信页面一般声明 utf-8；没有声明时 requests 可能按 latin-1 解码，
+    # 那样中文验证文案会变成乱码，导致标记匹配不上。
+    if not response.encoding or response.encoding.lower() == "iso-8859-1":
+        response.encoding = response.apparent_encoding or "utf-8"
     html = response.text
-    if any(marker in html for marker in _BLOCK_MARKERS):
-        _out("    文章页要求人工验证（风控），跳过")
+
+    marker = next((item for item in WECHAT_BLOCK_MARKERS if item in html), None)
+    if marker is not None:
+        return ArticlePage("blocked", html=html, detail=f"命中验证标记「{marker}」")
+
+    # 正常文章页一定有 <div id="js_content">；没有就按验证页/非文章页处理。
+    if re.search(r"""id\s*=\s*["']js_content["']""", html) is None:
+        return ArticlePage(
+            "blocked", html=html, detail="页面没有 js_content（疑似验证页/非文章页）"
+        )
+
+    return ArticlePage("ok", html=html)
+
+
+def _usable_image_url(value: object) -> str | None:
+    """头像地址只要 http(s)/协议相对；data:、javascript: 一律不要。"""
+
+    candidate = str(value or "").strip()
+    if not candidate:
         return None
-
-    soup = BeautifulSoup(html, "html.parser")
-    node = soup.select_one("img.profile_avatar")
-    if node is not None:
-        source = node.get("src") or node.get("data-src")
-        if source:
-            return urljoin(url, str(source).strip())
-
-    match = re.search(r"""round_head_img\s*=\s*["']([^"']+)""", html)
-    if match:
-        return urljoin(url, match.group(1).strip())
+    if candidate.startswith(("//", "http://", "https://")):
+        return candidate
     return None
 
 
-def wechat_avatar_url(client: WeReadMobileClient, conn, account_key: str) -> tuple[str, str] | None:
-    """按 `/book/info` → 首篇文章 mpInfo → 文章页的优先级找头像。"""
-
-    info = client.get_info(account_key)
-    found = find_avatar_url(info)
-    if found is not None:
-        return found[0], f"/book/info:{found[1]}"
-
-    _out("    /book/info 里没有头像字段，改看最近文章的 mpInfo")
-    articles = client.get_articles(account_key, count=1, synckey=0)
-    for article in articles:
-        found = find_avatar_url(article.raw or {})
-        if found is not None:
-            return found[0], f"/mp/chapters:{found[1]}"
-
-    _out("    mpInfo 里也没有，改看文章页 profile_avatar")
-    article_url = latest_article_url(conn, account_key)
-    if not article_url:
-        _out("    库里没有该公众号的文章 URL，无法兜底")
+def _absolute_image_url(page_url: str, value: object) -> str | None:
+    candidate = _usable_image_url(value)
+    if candidate is None:
         return None
-    avatar = profile_avatar_from_article_page(article_url)
-    return (avatar, "article-page:profile_avatar") if avatar else None
+    return urljoin(page_url, candidate)
 
 
-def fetch_wechat(config, conn, *, force: bool) -> tuple[int, int, int]:
-    """抓微信账号头像。返回 (成功, 跳过, 失败)。
+def _node_image_url(node, page_url: str) -> str | None:
+    """取 `<img>` 的地址，兼容 `data-src` 等懒加载属性。"""
 
-    **会请求微信读书接口**。风控暂停期间不要运行。
+    for attr in _IMG_URL_ATTRS:
+        url = _absolute_image_url(page_url, node.get(attr))
+        if url is not None:
+            return url
+    return None
+
+
+def _near_js_name_avatar(soup: BeautifulSoup, page_url: str) -> str | None:
+    """找 `#js_name` 附近（自己/父容器/rich_media_meta 区域）的头像。"""
+
+    name = soup.select_one("#js_name")
+    if name is None:
+        return None
+
+    if name.name == "img":
+        url = _node_image_url(name, page_url)
+        if url is not None:
+            return url
+
+    # 直接子节点里的 <img>（有些模板把头像塞在昵称 span 内）
+    inner = name.find("img")
+    if inner is not None:
+        url = _node_image_url(inner, page_url)
+        if url is not None:
+            return url
+
+    # 往上找最多两层（昵称容器 → rich_media_meta 区域），只在这个小区域里找，
+    # 避免误把正文封面图当头像。
+    container = name
+    for _ in range(2):
+        container = container.parent
+        if container is None:
+            break
+        candidates = container.find_all("img")
+        if not candidates:
+            continue
+        # 优先 class/id 里带 avatar/head 的图片，其次才取区域里第一张。
+        for image in candidates:
+            marker = " ".join(image.get("class") or []).lower() + " " + str(
+                image.get("id") or ""
+            ).lower()
+            if any(word in marker for word in ("avatar", "head", "profile")):
+                url = _node_image_url(image, page_url)
+                if url is not None:
+                    return url
+        for image in candidates:
+            url = _node_image_url(image, page_url)
+            if url is not None:
+                return url
+    return None
+
+
+def parse_article_avatar(html: str, page_url: str) -> tuple[str, str] | None:
+    """从文章页 HTML 解析头像，返回 (url, 来源说明)。
+
+    优先级：`img.profile_avatar` → `img.round_head_img` → `#js_name` 附近 →
+    `rich_media_meta` 区域 → HTML 变量兜底。解析不到返回 None。
+    """
+
+    soup = BeautifulSoup(html, "html.parser")
+
+    for selector in WECHAT_AVATAR_SELECTORS:
+        for node in soup.select(selector):
+            url = _node_image_url(node, page_url)
+            if url is not None:
+                return url, selector
+
+    url = _near_js_name_avatar(soup, page_url)
+    if url is not None:
+        return url, "#js_name 附近"
+
+    # `rich_media_meta` 区域（昵称/时间/公众号名那一行）里的头像。
+    for selector in WECHAT_META_AVATAR_SELECTORS:
+        for node in soup.select(selector):
+            url = _node_image_url(node, page_url)
+            if url is not None:
+                return url, selector
+
+    # 有些页面把头像 URL 放在 JS 变量里（如 round_head_img）。
+    for pattern, source in (
+        (r"""profile_avatar\s*=\s*["']([^"']+)""", "profile_avatar 变量"),
+        (r"""round_head_img\s*=\s*["']([^"']+)""", "round_head_img 变量"),
+    ):
+        match = re.search(pattern, html)
+        if match:
+            url = _absolute_image_url(page_url, unescape(match.group(1)))
+            if url is not None:
+                return url, source
+    return None
+
+
+def fetch_wechat(config, conn, *, force: bool) -> tuple[int, int, int, int]:
+    """抓微信账号头像（走文章页）。返回 (成功, 跳过, blocked, 失败)。
+
+    每个账号最多请求一次文章页；验证页只记 blocked，不重试。
     """
 
     avatars_dir = Path(config.paths.data_dir) / AVATAR_DIR_NAME
@@ -518,82 +611,56 @@ def fetch_wechat(config, conn, *, force: bool) -> tuple[int, int, int]:
     ).fetchall()
     if not rows:
         _out("[wechat] 库里没有 wechat 账号，跳过")
-        return 0, 0, 0
+        return 0, 0, 0, 0
 
-    pending = [
-        row
-        for row in rows
-        if not is_already_done(avatars_dir, row["avatar_url"], force=force)
-    ]
-    if not pending:
-        _out(f"[wechat] {len(rows)} 个账号都已有头像，跳过")
-        return 0, len(rows), 0
-
-    store = CredentialStore(config.wechrss.credentials)
-    try:
-        record = store.get_record()
-    except FetcherError as exc:
-        _out(f"[wechat] 读取凭证失败：{exc}；等扫码登录后再运行")
-        return 0, len(rows) - len(pending), len(pending)
-
-    version_headers = (
-        WeReadAuthClient.version_headers()
-        if record.profile.startswith("eink")
-        else None
-    )
-    client = WeReadMobileClient(
-        record.accessToken,
-        record.vid,
-        timeout=config.wechrss.timeout_seconds,
-        version_headers=version_headers,
-    )
     session = requests.Session()
     session.headers.update(
         {
             "User-Agent": BROWSER_UA,
             "Accept": "image/avif,image/webp,image/png,image/*,*/*;q=0.8",
-            "Referer": "https://mp.weixin.qq.com/",
+            "Referer": WECHAT_REFERER,
         }
     )
 
-    ok = failed = 0
-    for index, row in enumerate(pending):
+    ok = skipped = blocked = failed = 0
+    for row in rows:
         key = str(row["account_key"])
         old_url = row["avatar_url"]
         name = row["display_name"]
         _out(f"[wechat] {key}（{name}）")
 
-        try:
-            found = wechat_avatar_url(client, conn, key)
-        except RiskControlError as exc:
-            _out(f"    遇到风控，停止本批微信抓取：{exc}")
-            _out("    等风控恢复后再运行 --wechat")
-            skipped_rest = len(pending) - index
-            if skipped_rest > 1:
-                _out(f"    剩余 {skipped_rest - 1} 个账号本次未尝试")
-            failed += skipped_rest
-            break
-        except AuthExpiredError as exc:
-            _out(f"    登录失效，停止本批微信抓取：{exc}")
-            skipped_rest = len(pending) - index
-            if skipped_rest > 1:
-                _out(f"    剩余 {skipped_rest - 1} 个账号本次未尝试")
-            failed += skipped_rest
-            break
-        except FetcherError as exc:
-            _out(f"    接口失败，跳过该账号：{exc}")
+        if is_already_done(avatars_dir, old_url, force=force):
+            _out(f"    已有头像 {old_url}，跳过（--force 可重抓）")
+            skipped += 1
+            continue
+
+        article_url = latest_ready_article_url(conn, key)
+        if not article_url:
+            _out("    库里没有 url_status='ready' 且有 URL 的文章，跳过")
             failed += 1
             continue
 
+        _out(f"    文章页 {article_url}")
+        page = fetch_article_page(session, article_url)
+        if page.status == "blocked":
+            _out(f"    被拦截（blocked）：{page.detail}；跳过，不重试")
+            blocked += 1
+            continue
+        if page.status == "failed":
+            _out(f"    文章页获取失败：{page.detail}；跳过该账号")
+            failed += 1
+            continue
+
+        found = parse_article_avatar(page.html, article_url)
         if found is None:
-            _out("    拿不到头像字段，跳过（不猜测、不扫正文图片）")
+            _out("    文章页可访问但没解析到头像（不扫正文图片），跳过")
             failed += 1
             continue
 
         avatar_source, field = found
         _out(f"    头像来源 {field}")
         downloaded = download_image(
-            session, avatar_source, referer="https://mp.weixin.qq.com/"
+            session, avatar_source, referer=WECHAT_REFERER
         )
         if downloaded is None:
             _out("    头像下载失败，跳过该账号")
@@ -607,8 +674,7 @@ def fetch_wechat(config, conn, *, force: bool) -> tuple[int, int, int]:
         _out(f"    [ok] {avatar_url}（{len(data)} 字节）")
         ok += 1
 
-    skipped = len(rows) - len(pending)
-    return ok, skipped, failed
+    return ok, skipped, blocked, failed
 
 
 # ---------------------------------------------------------------- 入口
@@ -616,9 +682,11 @@ def fetch_wechat(config, conn, *, force: bool) -> tuple[int, int, int]:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="一次性抓取账号头像（官网 favicon / 微信读书公众号头像）",
+        description="一次性抓取账号头像（官网 favicon / 微信公众号文章页头像）",
         epilog=(
-            "微信头像需风控恢复后运行：加 --wechat 才会请求微信接口。\n"
+            "微信头像依赖文章页可访问：文章页跳到「环境异常/完成验证/\n"
+            "wappoc_appmsgcaptcha」验证页时，该账号本次记为 blocked 并跳过\n"
+            "（不重试、不绕过验证），等风控恢复后重跑。\n"
             "默认不指定范围时只打印帮助，不会联网。"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -629,7 +697,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--wechat",
         action="store_true",
-        help="抓微信账号（会请求微信读书接口；需风控恢复后再运行）",
+        help=(
+            "抓微信账号（需要文章页可直接访问；"
+            "被「环境异常」验证页拦截时记为 blocked，不重试）"
+        ),
     )
     parser.add_argument(
         "--force", action="store_true", help="已有头像也重新抓"
@@ -650,7 +721,7 @@ def main(argv: list[str] | None = None) -> int:
         _out()
         _out(
             "[提示] 未指定范围：抓官网请加 --site；"
-            "微信头像需风控恢复后再加 --wechat。"
+            "微信头像需要文章页可访问，加 --wechat。"
         )
         return 2
 
@@ -667,12 +738,12 @@ def main(argv: list[str] | None = None) -> int:
     _out(f"模式：{'site ' if args.site else ''}{'wechat' if args.wechat else ''}"
          + ("（--force 强制重抓）" if args.force else ""))
     if args.wechat:
-        _out("[注意] --wechat 会请求微信读书接口；风控暂停期间不建议运行。")
+        _out("[注意] --wechat 会请求微信文章页；遇到验证页只记 blocked，不重试。")
     _out()
 
     conn = connect(config.paths.db_file)
     try:
-        total_ok = total_skipped = total_failed = 0
+        total_ok = total_skipped = total_blocked = total_failed = 0
 
         if args.site:
             ok, skipped, failed = fetch_site(config, conn, force=args.force)
@@ -683,20 +754,30 @@ def main(argv: list[str] | None = None) -> int:
             _out()
 
         if args.wechat:
-            ok, skipped, failed = fetch_wechat(config, conn, force=args.force)
+            ok, skipped, blocked, failed = fetch_wechat(
+                config, conn, force=args.force
+            )
             total_ok += ok
             total_skipped += skipped
+            total_blocked += blocked
             total_failed += failed
-            _out(f"[wechat] 完成：成功 {ok}，跳过 {skipped}，失败 {failed}")
+            _out(
+                f"[wechat] 完成：成功 {ok}，跳过 {skipped}，"
+                f"blocked {blocked}，失败 {failed}"
+            )
             _out()
     finally:
         conn.close()
 
     _out(
-        f"汇总：成功 {total_ok}，跳过 {total_skipped}，失败 {total_failed}"
+        f"汇总：成功 {total_ok}，跳过 {total_skipped}，"
+        f"blocked {total_blocked}，失败 {total_failed}"
     )
-    if total_failed:
-        _out("有账号失败；失败项已跳过，可稍后重跑（已成功的会自动跳过）。")
+    if total_failed or total_blocked:
+        _out(
+            "有账号本次未抓到头像（blocked/失败）；失败项已跳过，"
+            "文章页恢复后重跑即可（已成功的会自动跳过）。"
+        )
         return 1
     return 0
 
