@@ -202,9 +202,10 @@ def sync_account(
 
 
 def run_once(config: AppConfig, book_ids: list[str] | None = None) -> list[SyncStats]:
-    """同步一批公众号；默认取本地所有 active 的微信账号。"""
+    """默认同步 active 账号；共享凭证失效或触发风控时提前结束。"""
 
     if book_ids is None:
+        init_db(config.paths.db_file)
         conn = connect(config.paths.db_file)
         try:
             book_ids = [
@@ -221,6 +222,8 @@ def run_once(config: AppConfig, book_ids: list[str] | None = None) -> list[SyncS
         stats = sync_account(config, book_id, store=store)
         results.append(stats)
         logger.info("同步完成：%s", stats.summary())
+        if stats.status in {"auth_expired", "risk_control"}:
+            break
     return results
 
 

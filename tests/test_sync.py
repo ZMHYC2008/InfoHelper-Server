@@ -408,6 +408,35 @@ def test_fetch_articles_raises_when_refresh_fails(tmp_path: Path, monkeypatch) -
 # ---------------------------------------------------------------- run_once
 
 
+def test_run_once_initializes_empty_db(tmp_path):
+    assert sync.run_once(make_config(tmp_path)) == []
+
+
+@pytest.mark.parametrize("exc_type", [RiskControlError, AuthExpiredError, FetcherError])
+def test_run_once_stops_only_on_shared_credential_problem(tmp_path, monkeypatch, exc_type):
+    config = make_config(tmp_path)
+    calls = []
+
+    def fetch(config, store, book_id, *, limit, auth_client):
+        calls.append(book_id)
+        if book_id == "MP_WXS_1":
+            raise exc_type("测试失败")
+        return [make_article("r2", "第二个账号")]
+
+    monkeypatch.setattr(sync, "_fetch_articles", fetch)
+    results = sync.run_once(config, ["MP_WXS_1", "MP_WXS_2"])
+    if exc_type is FetcherError:
+        assert calls == ["MP_WXS_1", "MP_WXS_2"]
+        assert [result.status for result in results] == ["error", "ok"]
+        assert account_issue(config) == ""
+        assert feed_kinds(config) == ["new"]
+    else:
+        assert calls == ["MP_WXS_1"]
+        status = "risk_control" if exc_type is RiskControlError else "auth_expired"
+        assert [result.status for result in results] == [status]
+        assert account_issue(config) == status
+
+
 def test_run_once_only_syncs_active_wechat_accounts(
     tmp_path: Path, monkeypatch
 ) -> None:
