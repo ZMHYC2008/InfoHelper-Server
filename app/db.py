@@ -108,6 +108,38 @@ CREATE TABLE IF NOT EXISTS ip_ban (
     created_by  TEXT NOT NULL DEFAULT 'auto'
 );
 CREATE INDEX IF NOT EXISTS idx_ip_ban_until ON ip_ban(until_epoch);
+
+-- 二课活动（`/v1/activities`）。和 article/feed 完全独立：
+-- 活动是「有生命周期的状态」，不是归档的资讯，所以只存当前有效的那一批。
+CREATE TABLE IF NOT EXISTS activity (
+    -- "erke:<activityId>"，activityId 是 19 位随机串（不是自增数字）
+    activity_key  TEXT PRIMARY KEY,
+    source        TEXT NOT NULL DEFAULT 'erke',
+    name          TEXT NOT NULL,
+    -- 8 报名中 / 9 即将开始 / 10 签到中 / 11 待签退 / 12 签退中
+    status_code   INTEGER NOT NULL,
+    content_code  TEXT,
+    type_code     TEXT,
+    host_name     TEXT,
+    position      TEXT,
+    cover_url     TEXT,
+    summary       TEXT,
+    body          TEXT,
+    start_at      TEXT,
+    end_at        TEXT,
+    apply_end_at  TEXT,
+    quota         INTEGER,
+    enrolled      INTEGER,
+    -- 上游的创建/修改时间（不是我们第一次看到它的时候）
+    created_at    TEXT,
+    updated_at    TEXT,
+    first_seen_at TEXT NOT NULL,
+    last_seen_at  TEXT NOT NULL,
+    -- 整条原始对象，上游加字段不用改表
+    raw_json      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_activity_created ON activity(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_activity_start ON activity(start_at);
 """
 
 

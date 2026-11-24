@@ -9,6 +9,8 @@
 - `GET  /v1/posts`            动态流（主界面）
 - `GET  /v1/posts/{key}`      单条动态（不含正文，正文由客户端抓）
 - `GET  /v1/sources`          可订阅单位清单
+- `GET  /v1/activities`       二课活动全集（报名中/即将开始/签到中…）
+- `GET  /v1/activities/{key}` 单条活动详情（含活动介绍全文）
 
 设计原则：
 - 读接口只访问本地 SQLite，不碰外部服务；写接口（注册公众号）才转发。
@@ -587,6 +589,121 @@ def build_router(config: AppConfig) -> APIRouter:
                     for row in rows
                 ],
             }
+        finally:
+            conn.close()
+
+    # ---------------------------------------------------------------- 二课
+
+    def _activity_payload(row: Any, *, with_body: bool = False) -> dict[str, Any]:
+        """一条活动对客户端的形状。
+
+        ## 为什么是白名单不是 `dict(row)`
+
+        上游实体里带 `adminPhone` / `personPhone` / `createdBy` 这些
+        个人数据。它们会进 `raw_json`（留档），但**绝不能出现在对外接口**里。
+        所以这里逐字段挑，不用 `dict(row)`。
+
+        ## 为什么列表不给全文
+
+        `txt` 单条最长几百字，十几个活动一起下发就是几十 KB。
+        列表给 `summary`（140 字），全文走 `/v1/activities/{key}`。
+        """
+
+        from app.erke.store import CONTENT_LABELS, STATUS_LABELS, TYPE_LABELS
+
+        quota = row["quota"]
+        enrolled = row["enrolled"]
+        seats_left = (
+            max(0, quota - enrolled)
+            if quota is not None and enrolled is not None
+            else None
+        )
+
+        payload: dict[str, Any] = {
+            "activity_key": row["activity_key"],
+            "id": str(row["activity_key"]).split(":", 1)[-1],
+            "name": row["name"],
+            "status": STATUS_LABELS.get(int(row["status_code"]), "未知"),
+            "status_code": int(row["status_code"]),
+            "content": CONTENT_LABELS.get(row["content_code"] or ""),
+            "content_code": row["content_code"],
+            "type": TYPE_LABELS.get(row["type_code"] or ""),
+            "type_code": row["type_code"],
+            "host": row["host_name"],
+            "position": row["position"],
+            "start_at": row["start_at"],
+            "end_at": row["end_at"],
+            "apply_end_at": row["apply_end_at"],
+            "quota": quota,
+            "enrolled": enrolled,
+            "seats_left": seats_left,
+            "cover_url": row["cover_url"],
+            "summary": row["summary"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+        if with_body:
+            payload["body"] = row["body"]
+        return payload
+
+    def _erke_meta(conn: sqlite3.Connection) -> dict[str, Any]:
+        from app.db import get_setting
+
+        last_run = get_setting(conn, "erke_last_run_at", "")
+        status = get_setting(conn, "erke_last_status", "")
+        return {
+            "synced_at": last_run or None,
+            # 没跑过 / 上一次失败都算「数据可能不新鲜」，客户端据此显示提示
+            "stale": status != "ok",
+            "last_status": status or None,
+        }
+
+    @router.get("/v1/activities", dependencies=[auth])
+    def list_activities() -> dict[str, Any]:
+        """二课活动全集：**响应就是全集**，客户端按 `activity_key` 自己比对。
+
+        ## 为什么不分页、不带 `since`
+
+        按状态过滤后只有几十条，一次下发是最便宜的。分页反而会毁掉
+        「响应即全集」这个前提 —— 客户端没法判断「这一页少了的那些」
+        是真的结束了还是还没翻到。
+
+        ## 删除怎么传达
+
+        客户端本地有、这次响应里没有 → 删。服务端不需要墓碑表。
+        代价是客户端必须理解「请求失败 ≠ 空列表」：只要不是 `ok: true`，
+        或者 `stale` 为真，就不能删本地数据。
+        """
+
+        from app.erke.store import load_activities
+
+        conn = connect(config.paths.db_file)
+        try:
+            rows = load_activities(conn)
+            items = [_activity_payload(row) for row in rows]
+            meta = _erke_meta(conn)
+            return {
+                "ok": True,
+                "count": len(items),
+                "total": len(items),
+                **meta,
+                "items": items,
+            }
+        finally:
+            conn.close()
+
+    @router.get("/v1/activities/{activity_key}", dependencies=[auth])
+    def get_activity(activity_key: str) -> dict[str, Any]:
+        """单条活动详情（含活动介绍全文）。"""
+
+        from app.erke.store import get_activity as load_one
+
+        conn = connect(config.paths.db_file)
+        try:
+            row = load_one(conn, activity_key)
+            if row is None:
+                raise ApiError(404, "not_found", "没有这个活动（可能已经结束）")
+            return {"ok": True, "activity": _activity_payload(row, with_body=True)}
         finally:
             conn.close()
 

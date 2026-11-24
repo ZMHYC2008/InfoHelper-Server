@@ -147,6 +147,27 @@ class SyncDefaultsConfig:
     quiet_hours: str = ""
 
 
+@dataclass(frozen=True)
+class ErkeConfig:
+    """二课（erke）渠道：抓「报名中 / 进行中」的活动。
+
+    ## 为什么没有 credentials / 密码
+
+    erke 的接口是 CAS 保护的。纯 HTTP 逆向登录会撞上 reCAPTCHA v3，
+    而存密码又违反项目既有边界。所以这里只有**周期**，token 走
+    `app_meta` + 控制台输入框：token 换得勤（实测 44 分钟起），
+    放 config.toml 的话每次换都要重启服务。
+
+    ## 默认周期比官网短
+
+    官网更新以「天」为单位，30 分钟都嫌密；二课是「报名窗口」，
+    晚 20 分钟可能就报满了。默认 20 分钟，控制台可调到 5 分钟。
+    """
+
+    enabled: bool = True
+    interval_seconds: int = 1200
+
+
 def _valid_quiet(value: str) -> bool:
     try:
         start, end = value.split("-", 1)
@@ -186,6 +207,7 @@ class AppConfig:
             enabled=False, college="", interval_seconds=1800
         )
     )
+    erke: ErkeConfig = field(default_factory=ErkeConfig)
 
 
 def _section(raw: dict, name: str) -> dict:
@@ -392,6 +414,17 @@ def load_config(path: str | Path | None = None) -> AppConfig:
                     f"可用值：{', '.join(COLLEGES)}"
                 )
 
+    # [erke] 是可选段：老配置没有它也能启动（默认开启，没 token 就空转）
+    erke_raw = raw.get("erke", {})
+    if not isinstance(erke_raw, dict):
+        raise ConfigError("[erke] 必须是配置段")
+    erke_enabled = erke_raw.get("enabled", True)
+    if not isinstance(erke_enabled, bool):
+        raise ConfigError("[erke].enabled 必须是布尔值")
+    erke_interval = erke_raw.get("interval_seconds", 1200)
+    if not isinstance(erke_interval, int) or erke_interval < 300:
+        raise ConfigError("[erke].interval_seconds 必须是不少于 300 的整数")
+
     # [admin] 是可选段：老配置没有它也能启动（默认开启 8001）
     admin_raw = raw.get("admin", {})
     if not isinstance(admin_raw, dict):
@@ -468,6 +501,10 @@ def load_config(path: str | Path | None = None) -> AppConfig:
             colleges=hdusite_colleges,
             all_colleges=hdusite_all_colleges,
             interval_seconds=hdusite_interval,
+        ),
+        erke=ErkeConfig(
+            enabled=erke_enabled,
+            interval_seconds=erke_interval,
         ),
         paths=PathsConfig(
             data_dir=_resolve_path(_require(paths_raw, "paths", "data_dir", str)),

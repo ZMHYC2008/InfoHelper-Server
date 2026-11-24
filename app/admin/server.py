@@ -49,6 +49,8 @@ from app.hdusite.ingest import (
     INTERVAL_SETTING_KEY,
     read_interval_override,
 )
+from app.erke import client as erke_client
+from app.erke import ingest as erke_ingest
 from app.wechat.auth import CredentialStore, LoginManager, WeReadAuthClient
 from app.wechat.client import WeReadMobileClient, article_url_from_mpinfo
 from app.wechat.errors import FetcherError
@@ -228,6 +230,13 @@ class SettingsPatch(BaseModel):
         le=INTERVAL_MAX,
         strict=True,
     )
+    # 二课抓取周期（秒）。下限 300 秒：活动不是秒级变化的，再密没意义。
+    erke_interval_seconds: int | None = Field(
+        default=None,
+        ge=erke_ingest.INTERVAL_MIN,
+        le=erke_ingest.INTERVAL_MAX,
+        strict=True,
+    )
     reset: bool = False
 
 
@@ -243,6 +252,31 @@ def _site_interval(config: AppConfig) -> int:
         read_interval_override(config.paths.db_file)
         or config.hdusite.interval_seconds
     )
+
+
+def _erke_interval(config: AppConfig) -> int:
+    """二课当前生效的抓取周期（秒）：控制台设置优先，其次配置文件。"""
+
+    return (
+        erke_ingest.read_interval_override(config.paths.db_file)
+        or config.erke.interval_seconds
+    )
+
+
+def _erke_block(status: dict[str, str]) -> dict[str, Any]:
+    """把 app_meta 里的原始字符串整理成控制台能直接渲染的形状。"""
+
+    try:
+        count = int(status.get("count") or 0)
+    except (TypeError, ValueError):
+        count = 0
+    return {
+        "token_set": status.get("token_set") == "1",
+        "last_run_at": status.get("last_run_at") or None,
+        "status": status.get("status") or None,
+        "message": status.get("message") or None,
+        "count": count,
+    }
 
 
 def _validate_quiet(value: str | None) -> str | None:
@@ -281,6 +315,16 @@ class AccountPatch(BaseModel):
     next_sync_at: str | None = None
     clear_next: bool = False
     kind: str | None = None
+
+
+class ErkeTokenIn(BaseModel):
+    """二课 token。
+
+    必须定义在模块层：`from __future__ import annotations` 会把注解变成字符串，
+    FastAPI 用模块全局名解析，函数里定义的类解析不到（会静默变成 422）。
+    """
+
+    token: str = ""
 
 
 def _sync_worker(config: AppConfig, book: str | None) -> None:
@@ -443,14 +487,18 @@ def create_admin_app(config: AppConfig) -> FastAPI:
 
     @app.get("/api/settings")
     def settings() -> dict[str, Any]:
+        status = erke_ingest.read_status(config.paths.db_file)
         return {
             "ok": True,
             **_sync_defaults(config),
             "hdusite_interval_seconds": _site_interval(config),
+            "erke_interval_seconds": _erke_interval(config),
+            "erke": _erke_block(status),
             "config_defaults": {
                 "default_interval_minutes": config.sync.default_interval_minutes,
                 "quiet_hours": config.sync.quiet_hours,
                 "hdusite_interval_seconds": config.hdusite.interval_seconds,
+                "erke_interval_seconds": config.erke.interval_seconds,
             },
             "paused_until": pause_until(config),
         }
@@ -460,9 +508,13 @@ def create_admin_app(config: AppConfig) -> FastAPI:
         quiet = _validate_quiet(body.quiet_hours)
         interval = body.default_interval_minutes
         site_interval = body.hdusite_interval_seconds
+        erke_interval = body.erke_interval_seconds
 
         if body.reset and (
-            quiet is not None or interval is not None or site_interval is not None
+            quiet is not None
+            or interval is not None
+            or site_interval is not None
+            or erke_interval is not None
         ):
             raise HTTPException(400, "恢复默认不能和保存设置同时提交")
 
@@ -471,8 +523,13 @@ def create_admin_app(config: AppConfig) -> FastAPI:
             with conn:
                 if body.reset:
                     conn.execute(
-                        "DELETE FROM app_meta WHERE key IN (?, ?, ?)",
-                        (SYNC_INTERVAL_KEY, SYNC_QUIET_KEY, INTERVAL_SETTING_KEY),
+                        "DELETE FROM app_meta WHERE key IN (?, ?, ?, ?)",
+                        (
+                            SYNC_INTERVAL_KEY,
+                            SYNC_QUIET_KEY,
+                            INTERVAL_SETTING_KEY,
+                            erke_ingest.INTERVAL_SETTING_KEY,
+                        ),
                     )
                 else:
                     overrides = []
@@ -484,6 +541,13 @@ def create_admin_app(config: AppConfig) -> FastAPI:
                         overrides.append(
                             (INTERVAL_SETTING_KEY, str(site_interval))
                         )
+                    if erke_interval is not None:
+                        overrides.append(
+                            (
+                                erke_ingest.INTERVAL_SETTING_KEY,
+                                str(erke_interval),
+                            )
+                        )
                     conn.executemany(
                         "INSERT INTO app_meta (key, value) VALUES (?, ?) "
                         "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -492,6 +556,84 @@ def create_admin_app(config: AppConfig) -> FastAPI:
         finally:
             conn.close()
         return settings()
+
+    # ---------------------------------------------------------------- 二课
+
+    _erke_sync_lock = threading.Lock()
+
+    @app.get("/api/erke/status")
+    def erke_status() -> dict[str, Any]:
+        """上一次同步的状态 + 当前周期。
+
+        `token_set` 只给布尔值，**不回显 token**：控制台页面可能被投屏/截图，
+        token 等价于用户的登录态。
+        """
+
+        status = erke_ingest.read_status(config.paths.db_file)
+        return {
+            "ok": True,
+            "interval_seconds": _erke_interval(config),
+            "config_interval_seconds": config.erke.interval_seconds,
+            **_erke_block(status),
+        }
+
+    @app.post("/api/erke/token")
+    def erke_save_token(body: ErkeTokenIn) -> dict[str, Any]:
+        token = body.token.strip()
+        if token.lower().startswith("bearer "):
+            token = token[7:].strip()
+        if len(token) < 20:
+            raise HTTPException(
+                400, "token 看起来不像 JWT；请从 localStorage.token 完整复制"
+            )
+
+        conn = connect(config.paths.db_file)
+        try:
+            with conn:
+                conn.execute(
+                    "INSERT INTO app_meta (key, value) VALUES (?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (erke_client.TOKEN_SETTING_KEY, token),
+                )
+        finally:
+            conn.close()
+        return {"ok": True, "token_set": True}
+
+    @app.delete("/api/erke/token")
+    def erke_clear_token() -> dict[str, Any]:
+        conn = connect(config.paths.db_file)
+        try:
+            with conn:
+                conn.execute(
+                    "DELETE FROM app_meta WHERE key = ?",
+                    (erke_client.TOKEN_SETTING_KEY,),
+                )
+        finally:
+            conn.close()
+        return {"ok": True, "token_set": False}
+
+    @app.post("/api/erke/sync")
+    def erke_sync_now() -> dict[str, Any]:
+        """立刻跑一轮（不阻塞请求）。多轮重叠没有意义，所以用锁挡住。"""
+
+        if not _erke_sync_lock.acquire(blocking=False):
+            raise HTTPException(409, "上一轮同步还没结束")
+
+        def worker() -> None:
+            try:
+                erke_ingest.run_once(config.paths.db_file)
+            except Exception as exc:  # noqa: BLE001
+                conn = connect(config.paths.db_file)
+                try:
+                    set_setting(conn, "erke_last_status", "error")
+                    set_setting(conn, "erke_last_message", str(exc)[:500])
+                finally:
+                    conn.close()
+            finally:
+                _erke_sync_lock.release()
+
+        threading.Thread(target=worker, daemon=True, name="erke-sync").start()
+        return {"ok": True, "started": True}
 
     # ---------------------------------------------------------------- 账号
 

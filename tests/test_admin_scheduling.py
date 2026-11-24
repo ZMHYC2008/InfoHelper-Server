@@ -49,6 +49,7 @@ def make_config(tmp_path: Path) -> SimpleNamespace:
             colleges=[],
             interval_seconds=1800,
         ),
+        erke=SimpleNamespace(enabled=True, interval_seconds=1200),
         wechrss=SimpleNamespace(
             credentials=tmp_path / "data" / "credentials.json",
             request_interval_seconds=2.0,
@@ -213,3 +214,93 @@ def test_explicit_clear_next_pauses(ctx):
     finally:
         conn.close()
     assert row["next_sync_at"] is None
+
+
+# ---------------------------------------------------------------- 二课
+
+def test_settings_exposes_erke_interval(ctx):
+    client, _ = ctx
+    body = client.get("/api/settings").json()
+
+    assert body["erke_interval_seconds"] == 1200
+    assert body["config_defaults"]["erke_interval_seconds"] == 1200
+    assert body["erke"]["token_set"] is False
+    assert body["erke"]["count"] == 0
+
+
+def test_erke_interval_can_be_saved_and_persists(ctx):
+    client, config = ctx
+    r = client.patch("/api/settings", json={"erke_interval_seconds": 600})
+    assert r.status_code == 200
+    assert r.json()["erke_interval_seconds"] == 600
+
+    from app.erke.ingest import read_interval_override
+
+    assert read_interval_override(config.paths.db_file) == 600
+
+
+def test_erke_interval_rejects_too_fast(ctx):
+    """5 分钟是下限：活动不是秒级变化的，再密只是白白打上游。"""
+
+    client, _ = ctx
+    assert client.patch(
+        "/api/settings", json={"erke_interval_seconds": 60}
+    ).status_code in (400, 422)
+
+
+def test_reset_clears_erke_interval(ctx):
+    client, _ = ctx
+    client.patch("/api/settings", json={"erke_interval_seconds": 600})
+    r = client.patch("/api/settings", json={"reset": True})
+
+    assert r.status_code == 200
+    assert r.json()["erke_interval_seconds"] == 1200
+
+
+def test_erke_token_saved_but_never_echoed(ctx):
+    """控制台页面可能被截图，token 等价于登录态，所以只回布尔值。"""
+
+    client, config = ctx
+    token = "eyJhbGciOiJIUzUxMiJ9." + "x" * 40
+
+    r = client.post("/api/erke/token", json={"token": token})
+    assert r.status_code == 200
+    assert r.json()["token_set"] is True
+
+    assert client.get("/api/erke/status").json()["token_set"] is True
+    assert token not in str(client.get("/api/settings").json())
+
+    conn = dbmod.connect(config.paths.db_file)
+    try:
+        assert dbmod.get_setting(conn, "erke_token") == token
+    finally:
+        conn.close()
+
+
+def test_erke_token_strips_bearer_prefix(ctx):
+    client, config = ctx
+    r = client.post(
+        "/api/erke/token",
+        json={"token": "Bearer abcdefghijklmnopqrstuvwxyz"},
+    )
+    assert r.status_code == 200
+
+    conn = dbmod.connect(config.paths.db_file)
+    try:
+        assert dbmod.get_setting(conn, "erke_token") == "abcdefghijklmnopqrstuvwxyz"
+    finally:
+        conn.close()
+
+
+def test_erke_token_rejects_garbage(ctx):
+    client, _ = ctx
+    assert client.post("/api/erke/token", json={"token": "abc"}).status_code == 400
+
+
+def test_erke_token_can_be_cleared(ctx):
+    client, _ = ctx
+    client.post(
+        "/api/erke/token", json={"token": "eyJhbGciOiJIUzUxMiJ9." + "y" * 40}
+    )
+    assert client.delete("/api/erke/token").status_code == 200
+    assert client.get("/api/erke/status").json()["token_set"] is False

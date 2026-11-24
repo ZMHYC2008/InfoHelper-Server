@@ -493,7 +493,91 @@ X-API-Key: ...
 - `stats.total` 与去重后的实际条数一致（`by_channel` 之和 == `total`）；
 - 分类、概括、记忆都在客户端做，服务端不返回。
 
-### 4.9 错误约定
+### 4.9 二课活动：`/v1/activities`
+
+```http
+GET /v1/activities
+GET /v1/activities/<activity_key>
+X-API-Key: ...
+```
+
+```json
+{
+  "ok": true,
+  "count": 37,
+  "total": 37,
+  "synced_at": "2026-11-24T13:06:24+08:00",
+  "stale": false,
+  "last_status": "ok",
+  "items": [
+    {
+      "activity_key": "erke:qAkOddOKHxUPhofaFJf",
+      "id": "qAkOddOKHxUPhofaFJf",
+      "name": "材环学院创新班开班仪式",
+      "status": "报名中",
+      "status_code": 8,
+      "content": "创新创业",
+      "content_code": "2",
+      "type": "宣传",
+      "type_code": "4",
+      "host": "材料与环境工程学院",
+      "position": "科技馆二楼扇形报告厅",
+      "start_at": "2026-11-25T13:30:00+08:00",
+      "end_at": "2026-11-25T15:00:00+08:00",
+      "apply_end_at": "2026-11-25T00:00:00+08:00",
+      "quota": 29,
+      "enrolled": 0,
+      "seats_left": 29,
+      "cover_url": "https://hd-erke.oss-cn-hangzhou.aliyuncs.com/2026/xxx.png",
+      "summary": "创新班开班第一讲",
+      "created_at": "2026-11-24T09:43:24+08:00",
+      "updated_at": "2026-11-24T09:44:46+08:00"
+    }
+  ]
+}
+```
+
+**这个接口和别的接口最大的区别：响应就是全集，没有游标、没有分页。**
+
+客户端按 `activity_key` 自己比对：
+
+| 本地 | 响应 | 动作 |
+|---|---|---|
+| 没有 | 有 | 插入 |
+| 有 | 有 | 覆盖更新 |
+| 有 | 没有 | **删除** |
+
+三条必须遵守的规则：
+
+1. **只有 `ok: true` 才能删。** HTTP 不是 200、或者 `ok: false` 时，
+   一个本地活动都不能删。
+2. **`stale: true` 时不要删。** 服务端上一轮抓取没成功，现在返回的是
+   上一份快照；`synced_at` 是那份快照的时间。
+3. **没有 `truncated` 字段就说明没截断。** 服务端不分页；将来如果活动多到
+   需要截断，会加 `truncated: true`，那时客户端同样不许删。
+
+`status_code` 只有这五个值，顺序就是生命周期：
+
+| code | status | 含义 |
+|---|---|---|
+| 8 | 报名中 | 还能报名 |
+| 9 | 即将开始 | 报名已截止，活动还没开始（**不是消失**） |
+| 10 | 签到中 | 进行中，可签到 |
+| 11 | 待签退 | 进行中，待签退 |
+| 12 | 签退中 | 收尾 |
+
+活动结束后会直接从列表消失。**服务端不保留历史**，所以客户端也不要指望能
+回看已结束的活动。
+
+`GET /v1/activities/<activity_key>` 返回 `{"ok":true,"activity":{...}}`，
+比列表多一个 `body`（活动介绍全文）；活动已经结束则返回 404 `not_found`。
+
+列表里的 `summary` 是 `body` 压平换行后的前 140 字，用来渲染卡片；
+**不要拿 `summary` 当正文**。
+
+> 排序：服务端按上游创建时间倒序返回，客户端不要再排。
+
+### 4.10 错误约定
 
 ```json
 { "ok": false, "error": { "code": "unauthorized", "message": "invalid api key" } }
@@ -516,7 +600,7 @@ X-API-Key: ...
 > `integration_disabled` / `link_resolution_blocked`）—— 那个外部进程 2026-11-23 已删除。
 > 现在 `POST /v1/accounts` 直接写本地库，链接解析也在本地做。
 
-### 4.10 字段说明
+### 4.11 字段说明
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
@@ -669,6 +753,30 @@ data class SyncLogEntity(
     val result: String,      // ok / error / unauthorized ...
     val message: String,
 )
+
+// 二课活动：**和文章完全无关的一张表**。
+// 没有 accountKey、没有游标 —— 服务端返回的就是全集，
+// 客户端每次同步做「有则改、无则删」，所以这张表不需要 seq。
+@Entity(tableName = "activities", primaryKeys = ["activityKey"])
+data class ActivityEntity(
+    val activityKey: String,    // = API 的 activity_key，单键
+    val name: String,
+    val statusCode: Int,
+    val contentCode: String?,
+    val typeCode: String?,
+    val host: String?,
+    val position: String?,
+    val startAt: String?,
+    val endAt: String?,
+    val applyEndAt: String?,
+    val quota: Int?,
+    val enrolled: Int?,
+    val coverUrl: String?,
+    val summary: String?,
+    val body: String?,          // 详情接口才给；可空、可懒加载
+    val createdAt: String?,
+    val updatedAt: String?,
+)
 ```
 
 建议：
@@ -677,6 +785,8 @@ data class SyncLogEntity(
 - 不要删除 cursor，即使清理旧文章；
 - 数据库迁移要写 `Migration`，不要 `fallbackToDestructiveMigration`；
 - 如果以后需要正文缓存，单独建表，不要污染文章元数据表。
+- **活动表和文章表不要互相引用**：活动会消失、文章会留存，混在一起会让
+  「删除本地活动」误伤文章；活动列表按 `createdAt` 倒序。
 
 ## 7. KMP 工程结构建议
 

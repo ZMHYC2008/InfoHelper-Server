@@ -604,10 +604,15 @@ async function loadSettings() {
     $("#settings-site-interval").value = Math.round(
       (data.hdusite_interval_seconds || 1800) / 60
     );
+    $("#settings-erke-interval").value = Math.round(
+      (data.erke_interval_seconds || 1200) / 60
+    );
     $("#settings-defaults").textContent = `配置文件默认：微信每 ${
       data.config_defaults.default_interval_minutes
     } 分钟，禁止时段 ${data.config_defaults.quiet_hours || "不限制"}；官网每 ${Math.round(
       (data.config_defaults.hdusite_interval_seconds || 1800) / 60
+    )} 分钟；二课每 ${Math.round(
+      (data.config_defaults.erke_interval_seconds || 1200) / 60
     )} 分钟`;
     $("#settings-save").disabled = false;
     $("#settings-reset").disabled = false;
@@ -617,6 +622,7 @@ async function loadSettings() {
       : "未暂停";
     setResumeVisible(Boolean(paused));
     $$("[data-resume]").forEach((btn) => (btn.hidden = !paused));
+    loadErke();
   } catch (err) {
     setMessage("#settings-message", `错误：${err.message}`, true);
   }
@@ -638,6 +644,11 @@ $("#settings-form")?.addEventListener("submit", async (event) => {
     setMessage("#settings-message", "官网抓取周期要在 1~1440 分钟之间", true);
     return;
   }
+  const erkeMinutes = Number($("#settings-erke-interval").value);
+  if (!Number.isFinite(erkeMinutes) || erkeMinutes < 5 || erkeMinutes > 1440) {
+    setMessage("#settings-message", "二课抓取周期要在 5~1440 分钟之间", true);
+    return;
+  }
   try {
     await api("/api/settings", {
       method: "PATCH",
@@ -646,11 +657,13 @@ $("#settings-form")?.addEventListener("submit", async (event) => {
         quiet_hours: quiet,
         // 后端单位是秒；1 分钟下限由后端校验（INTERVAL_MIN=60）
         hdusite_interval_seconds: Math.round(siteMinutes * 60),
+        // 二课下限 300 秒（5 分钟），后端同样校验
+        erke_interval_seconds: Math.round(erkeMinutes * 60),
       }),
     });
     setMessage(
       "#settings-message",
-      "已保存。官网周期会在下一轮生效（最长约 1 分钟）。"
+      "已保存。官网/二课周期会在下一轮生效（最长约 1 分钟）。"
     );
     loadSettings();
     refreshStatus();
@@ -671,6 +684,86 @@ $("#settings-reset")?.addEventListener("click", async () => {
     refreshStatus();
   } catch (err) {
     setMessage("#settings-message", `恢复失败：${err.message}`, true);
+  }
+});
+
+/* ---------------------------------------------------------------- 二课 */
+
+const ERKE_STATUS_LABELS = {
+  ok: "正常",
+  no_token: "未配置 token",
+  auth: "令牌失效",
+  error: "抓取失败",
+  empty: "上游返回 0 条（本轮未改库）",
+};
+
+function erkeStatusText(data) {
+  const bits = [];
+  bits.push(data.token_set ? "token 已配置" : "token 未配置");
+  if (data.status) {
+    const label = ERKE_STATUS_LABELS[data.status] || data.status;
+    const when = data.last_run_at
+      ? `，${fmtDate(new Date(data.last_run_at))}`
+      : "";
+    bits.push(`上次同步：${label}${when}`);
+  } else {
+    bits.push("还没同步过");
+  }
+  bits.push(`库里 ${data.count || 0} 条`);
+  bits.push(`每 ${Math.round((data.interval_seconds || 1200) / 60)} 分钟`);
+  if (data.message) bits.push(data.message);
+  return bits.join("；");
+}
+
+async function loadErke() {
+  try {
+    const data = await api("/api/erke/status");
+    $("#erke-status").textContent = erkeStatusText(data);
+    $("#erke-token-save").disabled = false;
+  } catch (err) {
+    $("#erke-status").textContent = `读取失败：${err.message}`;
+  }
+}
+
+$("#erke-token-form")?.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const token = $("#erke-token").value.trim();
+  if (!token) {
+    setMessage("#erke-message", "先粘贴 token", true);
+    return;
+  }
+  try {
+    await api("/api/erke/token", {
+      method: "POST",
+      body: JSON.stringify({ token }),
+    });
+    $("#erke-token").value = "";
+    setMessage("#erke-message", "已保存。点「立即同步一次」验证 token 是否可用。");
+    loadErke();
+  } catch (err) {
+    setMessage("#erke-message", `保存失败：${err.message}`, true);
+  }
+});
+
+$("#erke-token-clear")?.addEventListener("click", async () => {
+  if (!confirm("清除二课 token？清除后不再同步，已入库的活动会保留。")) return;
+  try {
+    await api("/api/erke/token", { method: "DELETE" });
+    setMessage("#erke-message", "已清除 token");
+    loadErke();
+  } catch (err) {
+    setMessage("#erke-message", `清除失败：${err.message}`, true);
+  }
+});
+
+$("#erke-sync")?.addEventListener("click", async () => {
+  try {
+    await api("/api/erke/sync", { method: "POST" });
+    setMessage("#erke-message", "已开始同步，几秒后状态会自动刷新");
+    setTimeout(loadErke, 4000);
+    setTimeout(loadErke, 12000);
+  } catch (err) {
+    setMessage("#erke-message", `同步失败：${err.message}`, true);
   }
 });
 

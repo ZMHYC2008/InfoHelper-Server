@@ -116,12 +116,24 @@
           <label>微信禁止时段（北京时间）<input id="settings-quiet" placeholder="例如 23:00-07:00" required></label>
           <label class="checkbox"><input id="settings-unrestricted" type="checkbox">不限制抓取时段</label>
           <label>官网抓取周期（分钟）<input type="number" id="settings-site-interval" min="1" max="1440" step="1" required></label>
+          <label>二课抓取周期（分钟）<input type="number" id="settings-erke-interval" min="5" max="1440" step="1" required></label>
           <p class="small" id="settings-defaults"></p>
           <div class="toolbar"><button class="primary" id="settings-save" disabled>保存设置</button><button type="button" id="settings-reset" disabled>恢复默认</button></div>
         </form>
         <p class="message" id="settings-message" role="status"></p>
       </article>
       <article class="card"><h3>风控门闩</h3><p id="settings-risk">正在读取…</p><p class="small">预计暂停时间到了也不会自动探测。请在确认上游已恢复后解除暂停。</p><button class="danger" id="settings-resume" data-resume hidden>解除风控暂停</button><p class="message" id="settings-risk-message" role="status"></p></article>
+      <article class="card">
+        <h3>二课活动</h3>
+        <p class="small">token 来自浏览器登录 <code>erke.hdu.edu.cn</code> 后的 <code>localStorage.token</code>，有效期约 44 分钟起，过期要重新复制。服务器不存密码，token 只存在本机数据库里，也不回显。</p>
+        <form id="erke-token-form" class="fields">
+          <label>Token<input type="password" id="erke-token" placeholder="eyJhbGciOiJIUzUxMiJ9…" autocomplete="off" required></label>
+          <div class="toolbar"><button class="primary" id="erke-token-save" disabled>保存 Token</button><button type="button" class="danger" id="erke-token-clear">清除</button></div>
+        </form>
+        <p class="small" id="erke-status">正在读取…</p>
+        <div class="toolbar"><button type="button" id="erke-sync">立即同步一次</button></div>
+        <p class="message" id="erke-message" role="status"></p>
+      </article>
     </div>
   </section>
   <section id="view-requests">

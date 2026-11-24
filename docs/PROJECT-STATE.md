@@ -353,8 +353,8 @@ wechrss 4.2.0 是完整 Flask 应用（Web UI + Scheduler + RSS/webhook/OPML/过
 
 ### 12.1 仓库状态
 
-- 分支 `main`，HEAD `685aff7`，工作区干净。
-- 本会话三个提交（从旧到新）：
+- 分支 `main`，工作区干净（本轮提交见 `git log`）。
+- 本会话的提交（从旧到新）：
 
 | 提交 | 内容 |
 |---|---|
@@ -362,10 +362,13 @@ wechrss 4.2.0 是完整 Flask 应用（Web UI + Scheduler + RSS/webhook/OPML/过
 | `2da08d5` | 清掉误提交的临时文件 |
 | `c3459d6` | 控制台：官网周期可调（app_meta + 热加载）、日期格式、微信「暂停」语义 |
 | `685aff7` | 按真实 API 返回校对客户端契约与相关文档 |
+| `0d14170` | 补齐会话交接（仓库状态 / 坑位 / 二课待决策 / 子 agent 规则） |
+| 本轮 | 二课（erke）渠道：`activity` 表 + `/v1/activities` + worker + 控制台 |
 
-- 测试 **327 passed**（本轮从 285 涨上来）。
-- 服务在跑（supervisor + 6 个子进程），`healthz` 200，公网地址
-  `http://j33634bb.natappfree.cc` 未变。
+- 测试 **354 passed**。
+- 服务在跑（supervisor + **7 个子进程**：sync / hdusite / erke / server / admin / natapp），
+  `healthz` 200，公网地址 `http://j33634bb.natappfree.cc`。
+- `/v1/activities` 已实测：37 条，`stale=false`。
 
 ### 12.2 本轮踩到 / 修掉的坑（细节见 known-issues.md）
 
@@ -381,35 +384,45 @@ wechrss 4.2.0 是完整 Flask 应用（Web UI + Scheduler + RSS/webhook/OPML/过
 7. **文档大面积滞后**：`android-kmp-terminal-guide.md` 停留在 v3 之前
    （缺 `/v1/feed`、`/v1/posts`、`/v1/sources`，有 `review_id`/`sender`/wechrss 错误码）。
 
-### 12.3 待决策：二课（erke）渠道 —— 调查已完成，未动代码
+### 12.3 二课（erke）渠道 —— **已实现**
 
-用户想要「二课活动（报名中/进行中）」接进来。子 agent `api-dev` 已把链路摸清：
+用户要「二课活动（报名中/进行中）」。上一轮只做了调查，本轮落地。
 
-- 后端 `https://erke.hdu.edu.cn/prod-api`，**RuoYi 框架**
-- `POST /prod-api/wechat/activityList?pageSize=N&pageNum=M`，body
-  `{"activityStatuses": [8,10], "activityContentArray": [], "hostName": ""}`
-  （`8`=报名中，`9`=即将开始，`10`=签到中，`11`=待签退，`12`=签退中）
-- `GET /prod-api/wechat/topActivityList`
-- 鉴权头是 **`Authorization: Bearer <token>`**；无 token 会 302 到 CAS
-- 全量 2250 条，过滤 `[8,10]` 后约 **16 条**
-- token 来自用户手动登录后台后 localStorage 的 `token`，**至少 44 分钟有效**，
-  JWT payload 无 `exp`（有效期由服务端 Redis 控），失效需人工换新的
-- **不需要** CAS 逆向 / reCAPTCHA / Playwright
-- ⚠️ 待验证风险：`python requests` 被 WAF 拦过（疑 TLS 指纹），
-  必须先确认 **httpx + 浏览器 UA 能否打通**，否则整个方案要调整
+**上游链路**（已实测）：
 
-**已否决的方案**（别再试）：纯 HTTP 逆向 CAS 登录（reCAPTCHA v3 卡死）、
-Playwright 登录（新依赖 + 仍要存密码）。
+| 项 | 值 |
+|---|---|
+| 后端 | `https://erke.hdu.edu.cn/prod-api`（RuoYi） |
+| 列表 | `POST /prod-api/wechat/activityList?pageSize=100&pageNum=1` |
+| 请求体 | `{"activityStatuses":[8,9,10,11,12],"activityContentArray":[],"hostName":""}` |
+| 鉴权 | `Authorization: Bearer <token>`；无 token 302 到 CAS |
+| 返回 | `{"code":200,"total":37,"rows":[...]}`，**列表里就带 `txt` 全文和 `postId` 海报** |
+| token | 网页端 `localStorage.token`，JWT 无 `exp`，Redis 控，实测 ≥44 分钟 |
 
-**已定的设计约束**（给下一轮 / 子 agent）：
+**关键字段**：`activityId`（19 位 nanoid，不是数字）、`activityName`、`txt`（活动介绍）、
+`postId`（海报完整 OSS URL）、`activityStartTime/EndTime`、`applyEndTime`、
+`applyCount`（名额）、`totalCount`（**已报名**）、`createdTime`、`activityStatus`。
+
+**隐私边界**：上游实体带 `adminPhone` / `person` / `personPhone` / `createdBy` /
+`auditor1..3`。它们进 `raw_json` 留档，**不进对外接口**。
+
+**设计决定**（和上一轮的差异已标注）：
 
 | 项 | 决定 | 理由 |
 |---|---|---|
-| token 存哪 | `app_meta` + 控制台输入框 | `config.toml` 要重启才生效，token 换得勤 |
-| 接口 | `GET /v1/activities`（平铺） | 和 `/v1/posts` 同级，不搞 `/v1/erke/*` 嵌套 |
-| 存储 | 新建 `activity` 表 | 活动字段和 `article` 对不上，别污染 feed/posts |
-| 同步 | 一次性：粘 token → 全量同步 → 之后读缓存 | token 短命，不做后台定时抓 |
-| 密码 | **不存** | 项目既有边界：不存统一身份认证密码 |
+| 状态集合 | `[8,9,10,11,12]` | 官方 H5 自己用 `[5,8,9,10,11,12]`；我们去掉 5（已完结）。**必须含 9**，否则活动会在 8→9 时消失、9→10 时重现 |
+| 对外形状 | `GET /v1/activities` **返回全集**，客户端按 key 比对 | 不分页、不带 `since`、不做墓碑/版本号 |
+| 删除 | 本轮没出现就删，**不宽限** | 用户明确要求 |
+| 安全阀 | 0 条 / 条数骤降过半 → **只增改不删** | 「抓不到」≠「都没有」，否则一次失败清空整库 |
+| 存储 | 新表 `activity`，硬删 | 活动字段和 `article` 对不上；不进 feed |
+| token | `app_meta.erke_token` + 控制台输入，**不回显** | 存密码违反项目边界；config 要重启 |
+| 周期 | 默认 1200 秒，控制台可调（下限 300） | 报名窗口比资讯时效性强 |
+
+**已实现物**：`app/erke/{client,store,ingest,cli}.py`、`activity` 表、
+`/v1/activities` + `/v1/activities/{key}`、控制台「设置 → 二课活动」、
+supervisor 第 7 个子进程（`logs/erke.log`）、`[erke]` 配置段。
+
+**未做**：客户端（Android）尚未接这个接口；海报只下发 URL，没有转存本地。
 
 ### 12.4 协作方式（子 agent）
 

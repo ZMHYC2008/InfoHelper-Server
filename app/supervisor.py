@@ -6,7 +6,9 @@
 supervisor (run.py)
 ├── python -m app.sync        # 微信抓取 → info.db（内化，不再有 wechrss 进程）
 ├── python -m app.hdusite.cli # 官网抓取
+├── python -m app.erke.cli    # 二课活动同步（token 人工维护，20 分钟一轮）
 ├── python -m app.server      # 本地 HTTP 服务
+├── python -m app.admin.server# 本机控制台（只绑回环）
 └── natapp.exe                # 内网穿透客户端，stdout 被 supervisor 读取
 ```
 
@@ -199,6 +201,11 @@ class Supervisor:
         self.site_log: BinaryIO | None = None
         self.site_monitor: asyncio.Task | None = None
 
+        # 二课（erke）活动同步 worker
+        self.erke_proc: asyncio.subprocess.Process | None = None
+        self.erke_log: BinaryIO | None = None
+        self.erke_monitor: asyncio.Task | None = None
+
         # 浏览器控制台（只绑回环）
         self.admin_proc: asyncio.subprocess.Process | None = None
         self.admin_log: BinaryIO | None = None
@@ -211,6 +218,7 @@ class Supervisor:
         self.ingest_backoff = RestartBackoff()
         self.site_backoff = RestartBackoff(initial=1.0, max_delay=120.0)
         self.admin_backoff = RestartBackoff()
+        self.erke_backoff = RestartBackoff(initial=1.0, max_delay=120.0)
 
         self.publish_generation = 0
         self.publish_lock = asyncio.Lock()
@@ -229,6 +237,11 @@ class Supervisor:
             await self._start_site()
             self.site_monitor = asyncio.create_task(
                 self._monitor_site(), name="site-monitor"
+            )
+
+            await self._start_erke()
+            self.erke_monitor = asyncio.create_task(
+                self._monitor_erke(), name="erke-monitor"
             )
 
             await self._start_server()
@@ -401,6 +414,83 @@ class Supervisor:
                 pass
 
             await self._start_site()
+
+    async def _start_erke(self) -> None:
+        """启动二课活动同步 worker。
+
+        ## 为什么要独立进程
+
+        它的失败模式和另外两个 worker 完全不同：token 是**人工粘的**，
+        会周期性失效。失效期间它每轮什么都不做，但不能影响微信/官网。
+
+        ## 周期从哪来
+
+        不传 `--interval`，让它每轮重读控制台设置（`app_meta`），
+        否则在控制台改周期必须重启 worker。没设置时回落到
+        `[erke].interval_seconds`（默认 1200 秒）。
+        """
+
+        if not self.config.erke.enabled:
+            logger.info("[erke].enabled = false，跳过二课同步")
+            return
+
+        log_dir = self.config.paths.log_dir
+        log_dir.mkdir(parents=True, exist_ok=True)
+
+        if self.erke_log is not None:
+            self.erke_log.close()
+
+        self.erke_log = open(log_dir / "erke.log", "ab", buffering=0)
+        cmd = [
+            sys.executable,
+            "-m",
+            "app.erke.cli",
+            "--loop",
+            "--config",
+            str(self.config_path),
+        ]
+        logger.info(
+            "启动二课同步 worker：%s（间隔=%ds，可在控制台「设置」调整）",
+            " ".join(cmd),
+            self.config.erke.interval_seconds,
+        )
+
+        try:
+            self.erke_proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                cwd=str(PROJECT_ROOT),
+                stdout=self.erke_log,
+                stderr=asyncio.subprocess.STDOUT,
+            )
+        except (FileNotFoundError, OSError) as exc:
+            logger.error("无法启动二课同步 worker：%s", exc)
+            self.erke_proc = None
+        else:
+            self.erke_backoff.on_started()
+
+    async def _monitor_erke(self) -> None:
+        while not self.shutdown_event.is_set():
+            proc = self.erke_proc
+            if proc is None:
+                return
+
+            code = await proc.wait()
+            if self.shutdown_event.is_set():
+                return
+
+            delay = self.erke_backoff.next_delay()
+            logger.error(
+                "二课同步 worker 退出（code=%s），%.0f 秒后重启", code, delay
+            )
+            try:
+                await asyncio.wait_for(
+                    self.shutdown_event.wait(), timeout=delay
+                )
+                return
+            except asyncio.TimeoutError:
+                pass
+
+            await self._start_erke()
 
     async def _start_admin(self) -> None:
         """启动本机浏览器控制台（只绑回环，不经过 natapp）。"""
@@ -710,6 +800,7 @@ class Supervisor:
             self.server_monitor,
             self.ingest_monitor,
             self.site_monitor,
+            self.erke_monitor,
             self.admin_monitor,
         ):
             if task is not None and not task.done():
@@ -720,6 +811,7 @@ class Supervisor:
             ("server", self.server_proc),
             ("sync", self.ingest_proc),
             ("hdusite", self.site_proc),
+            ("erke", self.erke_proc),
             ("admin", self.admin_proc),
         ):
             if proc is None or proc.returncode is not None:
@@ -739,6 +831,10 @@ class Supervisor:
         if self.site_log is not None:
             self.site_log.close()
             self.site_log = None
+
+        if self.erke_log is not None:
+            self.erke_log.close()
+            self.erke_log = None
 
         if self.admin_log is not None:
             self.admin_log.close()
