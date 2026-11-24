@@ -16,3 +16,6 @@ dist/
 external/natapp/*.exe
 # wechrss 上游只作对照参考（内化后不再运行），验证通过后删除；不进版本库
 external/wechrss/
+
+# �ύ��Ϣ��ʱ�ļ�
+_commitmsg.txt
