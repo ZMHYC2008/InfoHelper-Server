@@ -1,10 +1,16 @@
 # 安卓 KMP 终端：技术方案、接口契约与实现建议
 
 > 读者：实现 InfoHelper 安卓终端的开发者（当前项目作者）。
-> 日期：2026-11-06
+> 初版：2026-11-06；**接口契约已于 2026-11-24 按服务端实际返回逐字段校对**。
 > 配套文档：[android-kmp-notes.md](android-kmp-notes.md)（零散坑位）、[architecture.md](architecture.md)（服务端全貌）。
 >
 > 本文只描述终端怎么接服务端，不包含安卓代码实现。服务端当前版本 `0.2.0`。
+>
+> **v3 变更提醒（2026-11-23）**：自增 `article_id` 已废弃，身份改成
+> `account_key` + `article_key`；`/v1/posts` 用 `id` + `source_key`；
+> 只有 `new` 事件；正文不落库；wechrss 相关错误码全部消失。
+> 本文旧版本里出现的 `review_id`、`sender`、`account` 对象、wechrss 错误码**都不存在**，
+> 已在下面逐处改掉。
 
 ## 1. 目标与边界
 
@@ -58,10 +64,11 @@
 关键原则：
 
 - **发现层只在启动/失败时用**，不是每次同步都读 Gitee；
-- **游标是 `feed.seq` 数字**，不是时间；每（渠道，公众号）一个；
+- **单来源游标是 `feed.seq` 数字**，跨来源（`/v1/feed`、`/v1/posts`）是字符串游标；
+  每（渠道，账号）各存一个；
 - **`latest` 建游标，`incremental` 走增量**；
-- **本地 upsert 用 `article_key`（API 里的 `id`）**，不再有自增 `article_id`；
-  `review_id` 只是兼容字段；
+- **本地 upsert 用 `article_key`（`/v1/posts` 里叫 `id`）**，不再有自增 `article_id`；
+  **没有 `review_id` 这个字段**；
 - **先提交本地事务，再推进游标**，避免崩溃后丢数据。
 
 ## 3. 发现层：Gitee + 解密 + 校验
@@ -172,8 +179,14 @@ User-Agent: InfoHelper-Android/0.1
 
 - 请求/响应都是 UTF-8 JSON；
 - 时间字段是 ISO 8601，带 `+08:00`，例如 `2026-11-06T23:32:46+08:00`；
-- 游标是整数 `seq`，不要用时间；
-- `limit` 默认 10，服务端硬上限 200。
+- **游标有两种，别混用**：
+
+| 场景 | 接口 | 游标类型 |
+|---|---|---|
+| 单来源增量 | `/v1/articles`、`/v1/articles/latest` | **整数** `feed.seq` |
+| 跨来源聚合 | `/v1/feed`、`/v1/posts` | **字符串** `"<sort_key>\|<article_key>"` |
+
+- `limit`：`/v1/articles*` 默认 10，`/v1/feed`、`/v1/posts` 默认 20；服务端硬上限都是 **200**。
 
 ### 4.2 健康检查
 
@@ -183,9 +196,9 @@ GET /healthz
 
 不需要 API key。响应见 3.4。用途：校验地址、判断服务是否在线；不返回数据库或内部路径。
 
-### 4.2.1 账号清单（2026-11-23 新增）
+### 4.2.1 账号清单
 
-客户端用来渲染“一共有哪些账号、名字、图标、同步周期”。
+客户端用来渲染"一共有哪些账号、名字、图标、同步周期"。
 
 ```http
 GET /v1/accounts?channel=wechat
@@ -195,32 +208,66 @@ X-API-Key: ...
 ```json
 {
   "ok": true,
-  "channel": null,
-  "count": 11,
+  "channel": "wechat",
+  "count": 8,
   "items": [
     {
-      "key": "MP_WXS_3073501248",
+      "account_key": "MP_WXS_3073501248",
       "channel": "wechat",
       "kind": "公众号",
       "name": "杭电学生",
       "avatar_url": "/avatars/wechat_MP_WXS_3073501248.png",
-      "active": true,
-      "enabled": true,
       "articles": 26,
       "sync_interval_minutes": 360,
+      "next_sync_at": "2026-11-24T01:10:00+08:00",
       "last_synced_at": "2026-11-23T19:10:00+08:00",
-      "next_sync_at": "2026-11-24T01:10:00+08:00"
+      "last_status": "ok"
     }
   ]
 }
 ```
 
+- **主键字段叫 `account_key`**（不是 `key`）；
+- **没有 `active` / `enabled`**：暂停由 `next_sync_at` 为 `null` 表达；
 - `avatar_url` 是相对路径，客户端拼 `api_base` 即可；可能为 `null`
-  （客户端用名称首字做占位）。
-- `channel` 可选 `wechat` / `site`，不传返回全部。
-- `kind`：`公众号` / `部门` / `学院`，用于分组展示。
-- `/v1/sources` 仍保留，用于“官网学院选择”（含 19 个学院和默认部门）；
-  普通“我有哪些来源”列表用 `/v1/accounts`。
+  （客户端用名称首字做占位）；
+- `channel` 可选 `wechat` / `site`，不传返回全部；
+- `kind` 为空时服务端按渠道兜底成 `公众号` / `部门`；
+- `last_status` 取值：`ok` / `auth_expired` / `risk_control` / `error` / `paused`；
+- `/v1/sources` 仍保留，用于"官网学院选择"（见 4.2.2）；
+  普通"我有哪些来源"列表用 `/v1/accounts`。
+
+### 4.2.2 来源清单（官网学院选择用）
+
+```http
+GET /v1/sources?channel=site
+X-API-Key: ...
+```
+
+```json
+{
+  "ok": true,
+  "channel": "site",
+  "colleges": ["会计学院", "计算机学院", "..."],
+  "defaults": ["jwc", "hdu-news", "hq"],
+  "items": [
+    {
+      "account_key": "jwc",
+      "name": "教务处",
+      "college": null,
+      "is_college": false,
+      "active": true,
+      "articles": 104
+    }
+  ]
+}
+```
+
+- `items` 是**全部 19 个部门**（3 个校级 + 16 个学院），不是只返回选中的；
+- `defaults` 是 3 个校级部门的 `account_key`（永远订阅）；
+- `colleges` 是 16 个学院名，给"选学院"下拉用；
+- **没有 `college` 查询参数**：学院名的合法性只在服务端**配置加载阶段**校验，
+  写错会在服务端启动时报错，不会走 API 的 `unknown_college`。
 
 ### 4.3 注册公众号（可选）
 
@@ -236,33 +283,38 @@ Content-Type: application/json
 }
 ```
 
-`link` 和 `book_id` 至少给一个；`book_id` 是 wechrss 的 `MP_WXS_...`，比展示名稳定。
+`link` 和 `book_id` 至少给一个；`book_id` 形如 `MP_WXS_...`，比展示名稳定。
+
+> **注意**：注册成功后新号**不会自动开始抓取**（它的 `next_sync_at` 是
+> `null`，而调度只捞到期且非空的号）。要它开始跑，必须在控制台手动同步一次，
+> 或给它填一个「下次抓取」时间。终端侧目前没有这个能力，需要提示用户去控制台。
+
 已注册的号重复调用是幂等的。
 
-成功响应：
+成功响应（字段是扁平的，**没有 `account` 对象**）：
 
 ```json
 {
   "ok": true,
   "status": "added",
-  "account": { "channel": "wechat", "key": "MP_WXS_123", "name": "公众号名" },
+  "account_key": "MP_WXS_123",
+  "name": "公众号名",
   "created_locally": true
 }
 ```
 
 `status` 为 `added` 或 `exists`。注册在服务端本地完成（链接解析 / book_id 规范化），
-不再转发给外部进程；链接解析可能抓一次微信页面，遇到风控会返回 400/502 提示稍后再试。
+不转发给任何外部进程；短链解析可能抓一次微信页面，遇到风控返回 400。
 
 主要错误：
 
 | HTTP | code | 终端处理 |
 |---|---|---|
 | 400 | `bad_request` / `invalid_link` / `invalid_book_id` / `unsupported_channel` | 提示用户检查输入 |
-| 502 | `link_resolution_blocked` | 提示“微信侧风控，稍后再试” |
-| 502 | `wechrss_auth_error` / `wechrss_error` | 服务端内部问题，提示稍后重试 |
-| 503 | `wechrss_unavailable` / `integration_disabled` | 服务端 wechrss 未就绪，退避 |
+| 401 | `unauthorized` | 提示 API key 配置错误，不重试 |
+| 429 | `rate_limited` | 按 `Retry-After` 等待（加号接口单独限 10 次/分钟） |
 
-### 4.4 首次订阅：最新 N 篇
+### 4.4 首次订阅：最后入库的 N 篇
 
 ```http
 GET /v1/articles/latest?channel=wechat&account=MP_WXS_123&limit=10
@@ -277,14 +329,13 @@ X-API-Key: ...
 ```json
 {
   "ok": true,
-  "account": { "channel": "wechat", "key": "MP_WXS_123", "name": "公众号名" },
+  "account_key": "MP_WXS_123",
   "count": 2,
   "items": [
     {
       "seq": 1231,
       "kind": "new",
-      "article_key": "wechat:MP_WXS_123:MP_WXS_123_xxx",
-      "review_id": "MP_WXS_123_xxx",
+      "article_key": "MP_WXS_123:MP_WXS_123_xxx",
       "url": "https://mp.weixin.qq.com/s/...",
       "url_status": "ready",
       "title": "文章标题",
@@ -304,7 +355,13 @@ X-API-Key: ...
 
 语义：
 
-- 每篇文章只出现一次，取它**最后一次事件**；`kind` 可能是 `new` 或 `updated`；
+- 外层是**扁平的 `account_key` 字符串**，没有 `account` 对象；
+- `article_key` 是两段式 `"<account_key>:<dedupe_key>"`，**没有 `wechat:` 前缀**，
+  也**不返回 `review_id`**；
+- 每篇文章只出现一次，取它最后一次事件；**新代码只会是 `kind="new"`**
+  （库里还留有 251 条历史 `updated`，客户端按 `article_key` upsert 即可兼容）；
+- **"最新"指的是「最后入库」，不是发布时间最新**：历史补抓进来的老文章 `seq` 更大，
+  会排在前面。要按发布时间排序用 `/v1/feed` 或 `/v1/posts`；
 - `items` 按 `seq` 升序；UI 展示时自行倒序；
 - `cursor` 是该公众号当前最大 `feed.seq`，首次拿到后保存；
 - `has_older=true` 表示还有更早文章；`latest` 不会返回它们；
@@ -323,7 +380,7 @@ X-API-Key: ...
 ```json
 {
   "ok": true,
-  "account": { "channel": "wechat", "key": "MP_WXS_123", "name": "公众号名" },
+  "account_key": "MP_WXS_123",
   "count": 2,
   "items": [ ... ],
   "next_cursor": 1240,
@@ -335,10 +392,11 @@ X-API-Key: ...
 语义：
 
 - 返回 `feed.seq > cursor` 的事件，按 `seq` 升序；
-- 同一篇文章可能先后出现 `new` 和 `updated` 多条事件，终端按文章主键 upsert；
+- **只有 `new`**（补全摘要/封面不产生事件）；历史 251 条 `updated` 按 `article_key` 幂等处理；
 - `next_cursor` 是本次最后一条的 `seq`；没有新事件时保持传入值；
 - `has_more=true` 表示还有下一页，继续请求直到 false；
-- `cursor=0` 表示从最老的开始补拉。
+- `cursor=0` 表示从最老的开始补拉；
+- `cursor` 超过当前最大 `seq` 时返回 **410 `cursor_gone`**，终端应丢弃本地游标重走 `latest`。
 
 ### 4.6 历史补拉
 
@@ -352,7 +410,90 @@ X-API-Key: ...
 两条流可能返回同一篇文章，终端按 `article_key`（API 的 `id`）去重。
 补拉不要覆盖主游标；建议本地单独存 `backfill_cursor`。
 
-### 4.7 错误约定
+### 4.7 跨来源聚合：`/v1/feed`
+
+微信和官网混在一条流里，按发布时间倒序。**游标在这里变成字符串**。
+
+```http
+GET /v1/feed?channel=site&limit=20
+GET /v1/feed?account=jwc,hq&cursor=<上一页的 next_cursor>
+X-API-Key: ...
+```
+
+```json
+{
+  "ok": true,
+  "count": 20,
+  "items": [
+    {
+      "article_key": "jwc:a302913",
+      "source_key": "jwc",
+      "url": "https://jwc.hdu.edu.cn/2026/1116/c13022a302913/page.htm",
+      "url_status": "ready",
+      "title": "...",
+      "summary": "...",
+      "cover_url": null,
+      "published_at": "2026-11-19T00:00:00+08:00",
+      "first_seen_at": "2026-11-19T08:12:03+08:00",
+      "cursor": "2026-11-19T00:00:00+08:00|jwc:a302913"
+    }
+  ],
+  "next_cursor": "2026-11-19T00:00:00+08:00|jwc:a302913",
+  "has_more": true,
+  "total": 877
+}
+```
+
+- 游标 = `"<sort_key>|<article_key>"`，`sort_key = COALESCE(published_at, first_seen_at)`；
+  `article_key` 里**含冒号**，所以解析必须用「最后一个 `|` 切开」（`rpartition`），
+  不能按固定段数 split；
+- 非法游标**不报错**，当从头开始；
+- 按博达文章 id（URL 里的 `a<数字>`）跨栏目/跨来源去重，保留最新那条；
+- **去重只在「不传 account」或「传多个 account」时开启**；只传一个账号时不去重；
+- 外层没有 `account` 对象，来源只有 `source_key`，名称/头像去 `/v1/accounts` 查。
+
+### 4.8 动态流：`/v1/posts`（主界面）
+
+```http
+GET /v1/posts?limit=20
+GET /v1/posts/<article_key>
+X-API-Key: ...
+```
+
+```json
+{
+  "ok": true,
+  "count": 20,
+  "items": [
+    {
+      "id": "computer:a303137",
+      "source_key": "computer",
+      "kind": "article",
+      "title": "...",
+      "summary": null,
+      "cover_url": null,
+      "url": "https://computer.hdu.edu.cn/2026/1119/c12269a303023/page.htm",
+      "url_status": "ready",
+      "published_at": "2026-11-19T00:00:00+08:00",
+      "cursor": "2026-11-19T00:00:00+08:00|computer:a303137"
+    }
+  ],
+  "next_cursor": "...",
+  "has_more": true,
+  "stats": { "total": 877, "by_channel": { "site": 648, "wechat": 229 } }
+}
+```
+
+- **主键字段是 `id`**（值就是 `article_key`），来源是 `source_key`；
+  **没有 `sender` 对象**，也没有 `article_id` / `review_id`；
+- 列表和详情（`GET /v1/posts/{id}`，返回 `{"ok":true,"post":{...}}`）
+  **都不返回正文**，正文由客户端自己抓；
+- `stats` 是**全库**按渠道计数，**不随 `channel` / `account` 参数变化**；
+  要当前筛选结果的条数看 `count`；
+- `stats.total` 与去重后的实际条数一致（`by_channel` 之和 == `total`）；
+- 分类、概括、记忆都在客户端做，服务端不返回。
+
+### 4.9 错误约定
 
 ```json
 { "ok": false, "error": { "code": "unauthorized", "message": "invalid api key" } }
@@ -361,39 +502,48 @@ X-API-Key: ...
 | HTTP | code | 终端处理 |
 |---|---|---|
 | 400 | `bad_request` / `unsupported_channel` | 修参数，不重试 |
+| 400 | `invalid_book_id` / `invalid_link` | 提示用户检查输入 |
 | 401 | `unauthorized` | 不重试，提示 API key 配置错误 |
 | 403 | `banned` | IP 被临时封禁，按 `Retry-After` 等待，不要换 IP 重试 |
 | 404 | `account_not_registered` | 提示先注册公众号 |
+| 404 | `not_found` | 单条动态不存在 |
 | 409 | `account_ambiguous` | 改用 `account_key` 查询 |
 | 410 | `cursor_gone` | 丢弃本地游标，重新 `/latest` |
 | 429 | `rate_limited` | 按 `Retry-After` 等待 |
-| 502 | `link_resolution_blocked` / `wechrss_*` | 网络类退避，提示稍后重试 |
-| 503 | `wechrss_unavailable` / `not_ready` | 退避，服务端可能重启中 |
+| 503 | `not_ready` | 本地库暂时不可用，退避 |
 
-### 4.8 字段说明
+> **wechrss 相关错误码已全部消失**（`wechrss_auth_error` / `wechrss_unavailable` /
+> `integration_disabled` / `link_resolution_blocked`）—— 那个外部进程 2026-11-23 已删除。
+> 现在 `POST /v1/accounts` 直接写本地库，链接解析也在本地做。
+
+### 4.10 字段说明
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
-| `seq` | int | 事件游标，全局自增；同一账号内单调 |
-| `kind` | string | `new` / `updated`；`removed` 预留但当前不会出现 |
-| `article_key` | string | **稳定主键**（`channel:account_key:dedupe_key`），建议本地主键 |
-| `review_id` | string | 兼容字段，值等于 `dedupe_key`；官网是 `a<id>` |
+| `seq` | int | 事件游标，全局自增；同一账号内单调。**仅 `/v1/articles*` 有** |
+| `kind` | string | 新数据只有 `new`；历史残留 `updated`。没有 `removed` |
+| `article_key` | string | **稳定主键**（`<account_key>:<dedupe_key>`，**两段式，无 channel 前缀**） |
+| `id` | string | `/v1/posts` 里的主键，值等于 `article_key` |
+| `source_key` | string | 来源标识，等于 `account_key`；名称/头像去 `/v1/accounts` 查 |
+| `cursor` | string | 跨来源游标，`"<sort_key>\|<article_key>"` |
 | `url` | string? | 原文链接；可能为 null，见 `url_status` |
 | `url_status` | string | `ready` / `pending`；pending 时不要打开 |
 | `title` | string? | 标题 |
 | `summary` | string? | 摘要，可能为空 |
 | `summary_status` | string | `pending` / `ready` / `empty` / `failed` |
 | `cover_url` | string? | 封面图 |
-| `published_at` | string? | 文章发布时间，可能为空 |
+| `published_at` | string? | 文章发布时间，可能为空（官网只有日期，时间恒 `00:00:00`） |
 | `first_seen_at` | string | 服务端首次入库时间 |
-| `ingested_at` | string | 本条事件的入库时间 |
+| `ingested_at` | string | 本条事件的入库时间。**仅 `/v1/articles*` 有** |
 | `latest_ingested_at` | string? | 本次返回中最新的入库时间，仅展示用 |
 
 注意：
 
+- **不存在** `review_id`、`article_id`、`sender`、`account` 对象、`body`（正文）；
 - `summary` 为空是正常现象（公众号文章不一定有摘要），不要因此认为同步失败；
-- `url_status=pending` 时文章可能稍后通过 `updated` 事件补上 URL；
-- `kind=removed` 当前不会出现；遇到未知 kind 时只更新元数据，不删除本地文章。
+- **`url_status=pending` 的文章不会自动补 URL**：v3 不再产生 `updated` 事件，
+  补全是控制台手动动作。终端遇到 pending 就显示"暂无链接"，不要反复重试；
+- 遇到未知 `kind` 时只更新元数据，**不要删除**本地文章。
 
 ## 5. 同步状态机
 
@@ -454,9 +604,9 @@ suspend fun syncAccount(account: AccountRef) {
 
 ### 5.3 本地 upsert
 
-- 推荐主键：`article_key`（API 的 `id`），单键即可；
-- `review_id` 只作兼容字段，不单独作为跨重建的主键；
-- 同一篇文章收到 `updated` 时覆盖标题、摘要、URL、封面、发布时间；
+- 推荐主键：`article_key`（`/v1/posts` 里叫 `id`），**单键即可**；
+- **没有 `review_id` 这个字段**，不要照着旧文档建它；
+- 本地按同一个主键 upsert：重复事件直接覆盖，不会产生重复条目；
 - 如果本地已有 `last_seq`，只接受 `seq >= last_seq` 的事件，避免并发/补拉把旧数据写回去；
 - `url_status=pending` 时保留旧 URL（如果有），不要用空值覆盖。
 
@@ -481,14 +631,13 @@ data class AccountEntity(
 
 @Entity(
     tableName = "articles",
-    primaryKeys = ["accountKey", "reviewId"],
+    primaryKeys = ["articleKey"],
     indices = [Index("accountKey", "seq")]
 )
 data class ArticleEntity(
+    val articleKey: String,     // = API 的 article_key / posts 里的 id，单键
     val accountKey: String,
-    val reviewId: String,
-    val articleId: Long,
-    val seq: Long,          // 本文章最后一次应用的事件 seq
+    val seq: Long,              // 本文章最后一次应用的事件 seq
     val kind: String,
     val url: String?,
     val urlStatus: String,
@@ -498,7 +647,6 @@ data class ArticleEntity(
     val coverUrl: String?,
     val publishedAt: String?,
     val firstSeenAt: String?,
-    val updatedAt: String?,
     val ingestedAt: String?,
 )
 
@@ -506,7 +654,8 @@ data class ArticleEntity(
 data class CursorEntity(
     val channel: String,
     val accountKey: String,
-    val cursor: Long,
+    // 单来源是 feed.seq（整数）；跨来源用字符串游标 —— 用 TEXT 能同时装下
+    val cursor: String,
     val updatedAt: Long,
 )
 
@@ -684,19 +833,28 @@ WorkManager PeriodicWorkRequest(15 分钟)
   `Retry-After` 退避，不要通过换 IP/代理绕过。
 - 服务端只有**一个共享 API key**，无法区分设备；泄露只能整体作废。
 - `latest` 会跳过更早文章；完整历史必须用 `cursor=0` 补拉。
-- `removed` 事件预留但未实现；文章被删/下架目前不会通知。
-- `url_status=pending` 的文章暂时没有链接，等后续 `updated` 事件。
+- **`latest` 的"最新"是「最后入库」**，不是发布时间最新；补抓进来的老文章会排在前面。
+- **没有 `removed` 事件**：文章被删/下架不会通知终端。
+- **`url_status=pending` 的文章不会自动补链接**（v3 不再产生 `updated`），
+  补全是服务端控制台的手动动作。
 - 摘要可能永远为空（`summary_status=empty`），这是正常情况。
 - natapp 免费地址会变；发现层必须工作，不能把地址写死在代码里。
-- `POST /v1/accounts` 的链接解析可能触发微信侧风控；添加失败要让用户稍后再试。
+- `POST /v1/accounts` 的短链解析可能触发微信侧风控；失败要让用户稍后再试。
+- **新注册的号不会自动开始抓取**，要用户去控制台手动同步或填下次抓取时间。
 - 服务端数据库重建后 `article_key` 不变（业务键），本地主键直接用它。
 - 如果以后服务端加 `/v2`，终端按 `healthz.version` / 响应字段做兼容判断，
   不要静默猜测语义。
 
 ## 14. 与服务端文档的对应关系
 
-- 服务端链路、数据模型、决策：`docs/architecture.md`
-- 项目当前状态与交接：`docs/PROJECT-STATE.md`
-- 零散安卓坑位：`docs/android-kmp-notes.md`
-- 服务端接口实现：`app/api.py`
-- 示例终端（Python，仅演示状态机）：`client/terminal.py`
+| 想知道什么 | 看哪里 |
+|---|---|
+| 接口实现（唯一事实来源） | `app/api.py`、`app/feed.py`、`app/posts.py` |
+| 项目当前状态与交接 | `docs/PROJECT-STATE.md` |
+| 已知问题与雷区 | `docs/known-issues.md` |
+| 微信公众号的抓取与调度 | `docs/account-scheduling.md` |
+| 官网渠道细节 | `docs/hdusite.md` |
+| 零散安卓坑位 | `docs/android-kmp-notes.md` |
+| 示例终端（Python，仅演示状态机） | `client/terminal.py` |
+
+> 有冲突时**以代码为准**，然后回来改文档。

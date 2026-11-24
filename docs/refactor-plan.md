@@ -98,7 +98,7 @@ InfoHelper/                      ← 项目根（整体可拷贝）
   - 新增 `app/sync.py`（`--login` / `--once` / `--loop` / `--book`）
   - schema 迁移：`account_key` / `article_key` 业务键；删 `author/read_num/
     like_num/last_seen_at/updated_at/summary_checked_at/body`
-  - 文章只发 `new`；API 统一 `id` + `source`
+  - 文章只发 `new`；API 统一 `id` + `source_key`
   - 旧长链批量归一化（169/169）
   - 测试：201 绿（删除了 33 条过时用例；`test_sync`/`test_wechat` 补充中）
 - [x] 阶段 2：控制台后端

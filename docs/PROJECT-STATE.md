@@ -79,7 +79,7 @@ Gitee 公告栏 endpoint.json（AES-256-GCM，只放 api_base）
 
 - `app/hdusite/`：`boda.py`（博达适配）、`ingest.py`（抓取入库）、`sources.py`（部门/栏目）、`cli.py`。
 - `app/feed.py`：跨来源聚合（`/v1/feed`），复合游标、跨来源去重。
-- `app/posts.py`：动态流（`/v1/posts`），结构化 sender。
+- `app/posts.py`：动态流（`/v1/posts`），item 是 `id` + `source_key`（**没有 sender 对象**）。
 - `app/api.py`：所有 `/v1` 路由。
 
 **工具与示例**
@@ -208,8 +208,10 @@ item 结构（`/v1/posts`）：
   每号周期/时段/下次抓取在「账号」；说明见
   [`account-scheduling.md`](account-scheduling.md)（控制台 `/docs/...` 可读）。
 - **客户端契约**：契约文档在 **`AndroidAPP/docs/contracts/content.md`**（不在本仓库）；
-  本仓库的 [`android-kmp-terminal-guide.md`](android-kmp-terminal-guide.md) 已更新到
-  `id` + `source_key` + `GET /v1/accounts`；`AndroidAPP` 代码**还没改**。
+  本仓库的 [`android-kmp-terminal-guide.md`](android-kmp-terminal-guide.md) 已于
+  2026-11-24 **按真实 API 返回逐字段校对**（`account_key` 扁平化、`article_key` 两段式、
+  无 `review_id`/`sender`/`account` 对象、只有 `new`、补了 `/v1/feed` 与 `/v1/posts`）；
+  `AndroidAPP` 代码**还没跟着改**。
 - **抓取控制（v3）**：账号 `next_sync_at` + `sync_interval_minutes` +
   `quiet_hours`；0/空表示继承全局 `[sync]` 默认（周期 360、时段空）。
   `run_forever` 每 60s 只做本地到期检查，只同步 due 的号；官网走独立 worker。

@@ -50,7 +50,7 @@
 
 > **account = 部门，不是栏目。** 早期版本是"一个栏目一个 account"，
 > 11/22 改成部门级：同一篇通知常同时出现在部门的多个栏目里，
-> 按部门入库后 `UNIQUE(account_id, dedupe_key)` 天然合并。
+> 按部门入库后 `UNIQUE(account_key, dedupe_key)` 天然合并。
 
 ### 学院（16 个）
 
@@ -205,14 +205,14 @@ GET /v1/feed?cursor=<上一页的 next_cursor>
 > account 就会偏大（当前库里 0 重复，所以从前没暴露）。
 > 注意：**只传一个 `account` 时不去重**，此时 `total` 也不去重，两边依然一致。
 
-**游标是 `(published_at, article_id)` 复合值**，不是单账号的 `feed.seq`
-（那个跨账号无法比较）。非法游标**不报错**，当从头开始。
+**游标是 `(sort_key, article_key)` 复合值**（`sort_key = COALESCE(published_at, first_seen_at)`），
+不是单账号的 `feed.seq`（那个跨账号无法比较）。非法游标**不报错**，当从头开始。
 
 ### `GET /v1/sources`（新增）
 
 返回官网来源清单 + 可选学院，供客户端渲染"选择学院"。
 `channel=site` 时返回 3 个校级部门（`defaults`，永远订阅）+ 16 个学院
-（`colleges`），每个来源带 `articles` 数。
+（`colleges`），`items` 是全部 19 个部门，每个来源带 `articles` 数。
 
 ### `GET /v1/posts` / `/v1/posts/{id}`（新增）
 
