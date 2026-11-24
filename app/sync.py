@@ -206,8 +206,34 @@ def _fetch_articles(
         return client.get_articles(book_id, count=limit, synckey=0)
 
 
+def _active_pause(conn: sqlite3.Connection) -> int:
+    """读当前风控门闩（epoch 秒）。0 表示没有暂停。"""
+    try:
+        return int(get_setting(conn, "risk_pause_until", "0") or 0)
+    except ValueError:
+        return 0
+
+
 def _write_articles(config: AppConfig, book_id: str, articles: list) -> int:
-    """把一页/多页文章写进库，返回新增条数。只发 `new`。"""
+    """把一页/多页文章写进库，返回新增条数。只发 `new`。
+
+    ## 为什么这里不清 `risk_pause_until`
+
+    风控门闩是"停机保护"，语义是**必须人工确认**才能解除
+    （`--resume` 或控制台「解除暂停」）。但早期实现在每次写库成功时
+    都无条件 `set_setting(conn, "risk_pause_until", "0")`，于是：
+
+    - 门闩建立**之前**就发出、还没回来的请求，回来时顺手把它抹掉；
+    - 控制台同步线程（`app/admin/server.py` 的 `_sync_worker`）和后台
+      `run_forever` 是两个独立入口、各持独立限速器，可以同时跑；
+      一边刚写上门闩，另一边抓取成功就把它清了。
+
+    结果是"被风控后还在继续打上游"。所以这里**只清 `account_issue`**，
+    门闩交给人工清除。
+
+    而且 `account_issue` 也只在**没有活跃门闩**时才清——
+    否则控制台会显示"正常"，实际却处于停机状态，自相矛盾。
+    """
 
     conn = connect(config.paths.db_file)
     new_count = 0
@@ -230,8 +256,8 @@ def _write_articles(config: AppConfig, book_id: str, articles: list) -> int:
             )
             if kind == "new":
                 new_count += 1
-        set_setting(conn, "account_issue", "")
-        set_setting(conn, "risk_pause_until", "0")
+        if _active_pause(conn) == 0:
+            set_setting(conn, "account_issue", "")
         conn.commit()
     finally:
         conn.close()

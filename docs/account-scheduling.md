@@ -18,22 +18,48 @@
 | `quiet_hours` | 禁止抓取时段（`HH:MM-HH:MM`）；**空 = 继承全局** |
 | `next_sync_at` | 下次尝试时间；**NULL = 暂停/不抓** |
 | `last_synced_at` | 上次尝试时间 |
-| `last_status` | 上次结果：`ok` / `risk_control` / `auth_expired` / `error` |
+| `last_status` | 上次结果：`ok` / `risk_control` / `auth_expired` / `error` / `paused` |
 | `created_at` | 首次入库时间 |
+
+> 注意：本文档只描述**微信渠道**的调度。官网（`channel=site`）不参与这套
+> `next_sync_at` 机制，见第 6 节。
+
+---
+
+## 1.5 新账号不会自动开始抓
+
+`upsert_account` **不写 `next_sync_at`**，而调度只捞
+`next_sync_at IS NOT NULL AND next_sync_at <= now` 的号。
+所以新注册/新入库的账号默认是「永不自动抓」状态。
+
+要让它进入自动调度，二选一：
+
+- 控制台「抓取与登录」手动同步一次（成功后会算出下一次时间）；
+- 控制台「账号」页直接给它填一个「下次抓取」时间。
+
+---
 
 ## 2. 调度模型：到点必试一次
 
 后台每 60 秒只做一次**本地**检查，不发任何上游请求：
 
 ```text
-due = 所有 next_sync_at <= now 的账号
-for 账号 in due:
+due = 所有 next_sync_at <= now 的账号（按 next_sync_at 升序）
+for 账号 in due:              # 串行，一个号一次
     尝试抓取一次（可能成功，也可能被登录/风控/网络拦住）
     按结果计算下一次 next_sync_at
+    if 结果 in (auth_expired, risk_control, paused):
+        break                 # 中断本轮剩余号，60 秒后重新开始
+sleep 60
 ```
 
 也就是说：**`next_sync_at` 到了就一定尝试一次**，它相当于一个
-“外挂的定时器”；账号是否暂停只看 `next_sync_at` 是否为 NULL。
+"外挂的定时器"；单号是否暂停看 `next_sync_at` 是否为 NULL。
+
+> 一轮的**实际**耗时 ≈ 2 秒 × 号数 + 60 秒（所有请求串行过同一个限速器）。
+> 「每 60 秒一轮」是下限，不是真实节奏。
+
+---
 
 ## 3. 抓取之后，下一次时间怎么算
 
@@ -43,10 +69,12 @@ for 账号 in due:
 | 风控（risk_control） | now + `[wechrss].risk_pause_seconds`（默认 6 小时） |
 | 登录失效（auth_expired） | now + 30 分钟 |
 | 其他错误（error） | now + 15 分钟 |
-| 暂停/人工 | `next_sync_at = NULL` |
+| 人工暂停 | `next_sync_at = NULL`（**只由控制台/迁移产生**，同步层从不写 NULL） |
 
 算出来的时间如果落在**禁止时段**内，会顺延到时段结束（支持跨午夜，
 例如 `23:00-07:00` 会把 02:00 顺延到 07:00）。
+
+---
 
 ## 4. 全局默认与账号覆盖
 
@@ -54,29 +82,56 @@ for 账号 in due:
 
 ```toml
 [sync]
-default_interval_minutes = 360
-quiet_hours = ""            # 空 = 不限制
+default_interval_minutes = 360   # 允许范围 60–10080
+quiet_hours = ""                 # 空 = 不限制
 
 [hdusite]
-all_colleges = true         # 官网默认抓全部 19 个学院
+all_colleges = true              # 官网默认抓全部 19 个学院
 ```
 
 - 账号的 `sync_interval_minutes = 0` → 用 `[sync].default_interval_minutes`。
 - 账号的 `quiet_hours` 为空 → 用 `[sync].quiet_hours`。
-- 控制台「设置」页保存的是**运行时覆盖**（存 `app_meta`），优先级高于
+- 控制台「设置」页保存的是**运行时覆盖**（存 `app_meta` 的
+  `sync_default_interval_minutes` / `sync_quiet_hours`），优先级高于
   `config.toml`；点「恢复默认」会删掉覆盖，回到配置文件的值。
+- 全局周期覆盖**只在 60–10080 范围内被采纳**，超范围会静默丢弃、回落到配置，
+  界面上不会报错。
+- 控制台存一个**空** `quiet_hours` 是有效覆盖，会把 `config.toml` 里的窗口屏蔽掉。
+
+> 改 `config.toml` **不会热生效**：sync worker 是独立进程，启动时读一次配置。
+> 只有控制台存的 `app_meta` 覆盖是即时生效的。改配置文件要重启 supervisor。
 
 ## 5. 风控门闩与恢复
 
 - 上游返回 429 / `-2041` / `-2010` 时，除了写 `last_status`，还会写全局
-  `app_meta.risk_pause_until`。
-- **门闩非 0 就整段暂停**：后台、控制台同步、手动补全都不发出站请求。
+  `app_meta.risk_pause_until`（**epoch 秒**，`"0"` 表示无暂停）。
+  暂停时长 = `max(risk_pause_seconds, Retry-After)`。
+- **门闩非 0 就整段暂停**：后台每小时醒一次但不发任何出站请求；
+  控制台的同步/补全/批量补全三个入口直接返回 409。
   到达预计时间也**不会自动探测**，必须人工确认恢复。
 - 恢复方式：
-  - 控制台「总览」/「设置」点「解除风控暂停」；
+  - 控制台「总览」/「设置」点「解除风控暂停」（`POST /api/resume`）；
   - 或命令行 `python -m app.sync --resume`。
 - 风控是**账号级/会话级**的，不是单号问题；手机端微信读书正常不代表
   API 会话没被限。恢复后建议先单号小流量验证。
+
+> ⚠️ **一个必须知道的例外**
+>
+> **门闩不改变 `next_sync_at`**。风控后该号的 `next_sync_at` 已经是
+> now+6 小时；`--resume` 只清门闩，**不动任何 `next_sync_at`**。
+> 所以解除后该号仍要等到原定时间才会被自动抓——想立刻验证必须手动同步。
+>
+> ~~任意一次成功写库都会把门闩清成 0~~
+> **2026-11-24 已修**：成功写库**不再**清除 `risk_pause_until`，
+> 门闩只由 `--resume` / 控制台「解除暂停」清除。
+> `account_issue` 也只在没有活跃门闩时才被清空——否则控制台会显示"正常"
+> 但实际停机，自相矛盾。
+>
+> 为什么当初会写错：真实触发路径是**并发**——门闩建立前发出、还没回来的请求
+> 回来时顺手抹掉；控制台同步线程和后台 `run_forever` 是两个独立入口，
+> 各持独立限速器，可以同时跑。`tests/test_sync.py` 现在有 6 个测试锁住这条约束。
+
+---
 
 ## 6. 官网（channel=site）为什么没有“下次抓取”
 
@@ -86,6 +141,7 @@ all_colleges = true         # 官网默认抓全部 19 个学院
 
 因此控制台里官网账号的「周期 / 时段 / 下次抓取」是只读的，并标注
 “独立任务 · 固定周期”；给官网写非空 `next_sync_at` 会返回 400。
+`quiet_hours` 对官网也不生效——它只管微信 worker。
 
 ## 7. 控制台页面能做什么
 
@@ -102,15 +158,34 @@ all_colleges = true         # 官网默认抓全部 19 个学院
 ## 8. 常见问题
 
 **为什么某个号一直不抓？**
-看它的 `next_sync_at` 是否为 NULL（暂停），再看 `last_status` 是否
-`risk_control` / `auth_expired`；如果是风控，先解除门闩并确认上游恢复。
+先看它的 `next_sync_at`：
+
+- 为 NULL → 从没排过期（新号常见，见第 1.5 节）或被人为暂停；
+- 有值但没动 → 看 `last_status` 是否 `risk_control` / `auth_expired`；
+- 全局门闩 `app_meta.risk_pause_until` 非 0 时，**所有**微信号都不动。
+
+**为什么刚加的公众号不抓？**
+新号 `next_sync_at` 是 NULL，不在调度队列里。手动同步一次或填下次抓取时间。
 
 **为什么改了周期没立刻抓？**
 周期只影响“下次时间”的计算；当前 `next_sync_at` 不变。要立即抓，
 在“抓取与登录”里手动同步一次，或在账号页直接改下次抓取时间。
+
+**为什么解除风控后还是没抓？**
+`--resume` 只清门闩，不改 `next_sync_at`。风控时算出的下次时间是 6 小时后，
+所以解除后仍要等。想立刻验证就手动同步。
+
+**为什么改了 `config.toml` 没生效？**
+sync worker 是独立进程，启动时读一次配置。改完要重启 supervisor；
+控制台里存的 `app_meta` 覆盖才是即时生效的。
 
 **为什么官网改了周期没用？**
 官网走 `[hdusite].interval_seconds`，不是账号周期；见第 6 节。
 
 **为什么同步被 409 拒绝？**
 风控门闩非 0。确认上游恢复后解除暂停。
+
+**一次同步要多久？**
+所有 WeRead 请求串行过同一个限速器，默认 2 秒/请求。8 个号一轮 ≈ 20 秒起，
+号越多越慢。号多时不要指望“60 秒一轮”。
+

@@ -5,6 +5,8 @@ __pycache__/
 config.toml
 config.toml.bak*
 data/
+# 数据库备份（含真实文章数据，不进版本库）
+backup/
 logs/
 client_cache.json
 client_state.json

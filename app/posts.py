@@ -9,7 +9,7 @@ from __future__ import annotations
 import sqlite3
 from typing import Any
 
-from app.feed import make_cursor, parse_cursor, select_page
+from app.feed import count_feed_by_channel, make_cursor, parse_cursor, select_page
 
 
 def select_posts(
@@ -50,17 +50,19 @@ def post_payload(row: sqlite3.Row) -> dict[str, Any]:
 
 
 def post_stats(conn: sqlite3.Connection) -> dict[str, int]:
-    """按渠道统计；**不统计分类**（分类是客户端算的）。"""
+    """按渠道统计；**不统计分类**（分类是客户端算的）。
 
-    total = int(conn.execute("SELECT COUNT(*) AS n FROM article").fetchone()["n"])
-    by_channel: dict[str, int] = {}
-    for row in conn.execute(
-        "SELECT ac.channel AS channel, COUNT(*) AS n "
-        "FROM article a JOIN account ac ON ac.account_key = a.account_key "
-        "GROUP BY ac.channel"
-    ):
-        by_channel[row["channel"]] = int(row["n"])
-    return {"total": total, "by_channel": by_channel}
+    ## 口径
+
+    `/v1/posts` 永远开启跨来源去重（见 `select_posts` 的 `dedupe=True`），
+    所以 `stats` 也按去重后的行数算——否则 `total` 会比实际能翻出来的条数大。
+
+    注意 `stats` 是**全库**统计，不随 `/v1/posts` 的 `channel` / `account`
+    参数变化；要当前筛选结果的条数，看 `count`。
+    """
+
+    by_channel = count_feed_by_channel(conn, dedupe=True)
+    return {"total": sum(by_channel.values()), "by_channel": by_channel}
 
 
 __all__ = ["parse_cursor", "post_payload", "post_stats", "select_posts"]

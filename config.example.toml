@@ -26,18 +26,26 @@ path = "endpoint.json"
 access_token = "REPLACE_ME"
 
 [wechrss]
+# 段名保留（历史原因），但**实际生效的只有 4 个字段**：
+#   credentials / request_interval_seconds / timeout_seconds / risk_pause_seconds
+# 其余字段已无运行时作用，写了也不读。
+
 # 微信读书凭证；相对路径从项目根目录解析
 credentials = "data/credentials.json"
-# 微信同步间隔（秒）
-ingest_interval_seconds = 30
-# 单进程 WeRead 请求最小间隔（秒），不得小于 2
+
+# 单进程 WeRead 请求最小间隔（秒），配置层强制下限 2.0（防封号）
 request_interval_seconds = 2.0
-# 正常轮询周期（秒）：每轮对所有账号各拉一次；不要设成 30 秒
-sync_interval_seconds = 1800
-# 遇到风控后暂停多久（秒），期间所有入口都不发出站请求
-risk_pause_seconds = 21600
+
 # 单次 HTTP 超时（秒）
 timeout_seconds = 20.0
+
+# 遇到风控后暂停多久（秒），期间所有入口都不发出站请求
+risk_pause_seconds = 21600
+
+# ⚠️ 下面两个是**死配置**：仅为兼容旧配置保留，没有任何运行时作用。
+# 抓取节奏由 [sync].default_interval_minutes 和每号的 next_sync_at 决定。
+ingest_interval_seconds = 30
+sync_interval_seconds = 1800
 
 [seal]
 # 与客户端硬编码的口令一致
@@ -86,10 +94,13 @@ log_dir = "logs"
 [hdusite]
 # 学校官网渠道（channel="site"）。与上面的 [site]（个人静态网站）无关。
 enabled = true
-# 用户选的学院；留空 = 只抓校级公共栏目
+# 默认 true：抓全部 19 个学院；此时下面两项被完全忽略。
 all_colleges = true
+# 单选（兼容旧配置），只在 all_colleges=false 时生效
 college = ""
-# 抓取间隔（秒）
+# 多选，优先于 college；非空时优先，如 ["计算机学院", "通信工程学院"]
+colleges = []
+# 抓取间隔（秒）。官网更新以天为单位，30 分钟足够。
 interval_seconds = 1800
 
 [admin]
@@ -100,8 +111,15 @@ host = "127.0.0.1"
 port = 8001
 
 [sync]
-# 全局默认抓取周期；账号的 sync_interval_minutes=0 时继承它
+# 全局默认抓取周期（分钟）；账号的 sync_interval_minutes=0 时继承它。
+# 允许范围 60–10080。
 default_interval_minutes = 360
-# 全局禁止抓取时段（HH:MM-HH:MM，可跨午夜）；账号 quiet_hours 为空时继承
+# 全局禁止抓取时段（HH:MM-HH:MM，可跨午夜）；账号 quiet_hours 为空时继承。
 # 例：quiet_hours = "23:00-07:00"
 quiet_hours = ""
+
+# 抓取节奏说明（不要在这里配）：
+#   微信 worker 每 60 秒做一次**本地** next_sync_at 到期检查，
+#   只有到期的号才发出站请求；不是"秒级轮询上游"。
+#   新建/新注册的账号 next_sync_at 为 NULL，不会自动抓——
+#   要手动同步一次或在控制台「账号」页填下次抓取时间。

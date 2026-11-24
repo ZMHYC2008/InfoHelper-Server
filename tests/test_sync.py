@@ -140,6 +140,26 @@ def account_issue(config: SimpleNamespace) -> str:
         conn.close()
 
 
+def setting(config: SimpleNamespace, key: str, default: str = "") -> str:
+    conn = dbmod.connect(config.paths.db_file)
+    try:
+        return dbmod.get_setting(conn, key, default)
+    finally:
+        conn.close()
+
+
+def pause_until(config: SimpleNamespace) -> int:
+    return int(setting(config, "risk_pause_until", "0") or 0)
+
+
+def set_pause_until(config: SimpleNamespace, epoch: int) -> None:
+    conn = dbmod.connect(config.paths.db_file)
+    try:
+        dbmod.set_setting(conn, "risk_pause_until", str(epoch))
+    finally:
+        conn.close()
+
+
 # ---------------------------------------------------------------- 正常同步
 
 
@@ -218,6 +238,139 @@ def test_sync_account_twice_emits_no_updated_events(
     assert second.received == 2
     assert second.new == 0
     assert feed_kinds(config) == ["new", "new"]
+
+
+# ---------------------------------------------------------------- 风控门闩保护
+#
+# 2026-11-24 修的真问题：`_write_articles` 每次写库成功都无条件
+# `set_setting("risk_pause_until", "0")`，把"必须人工确认才恢复"的保证抹掉。
+#
+# 触发路径：门闩建立前就在飞的请求回来时；或控制台同步线程与后台循环并发时。
+# 这些测试锁住"写库成功不得清除门闩"这条约束。
+
+
+def test_successful_write_does_not_clear_risk_gate(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """成功写库**不能**把风控门闩清零。
+
+    ## 为什么要直接测 `_write_articles`
+
+    真实触发路径是**并发**：
+    - 门闩建立**之前**就发出、还没回来的请求，回来时顺手把它抹掉；
+    - 控制台同步线程和后台 `run_forever` 是两个独立入口、各持独立限速器。
+
+    `sync_account` 入口处有门闩检查（门闩在就直接 `paused`），
+    所以从入口测不出这个问题 —— 必须直接调写库函数，
+    模拟"检查时还没门闩、写库时门闩已经建立"的时序。
+    """
+
+    config = make_config(tmp_path)
+    seed_account(config)
+    patch_fetch(monkeypatch, [make_article("r1", "标题1")])
+
+    # 模拟：请求已经发出（门闩尚不存在），此时另一个入口写上了门闩
+    set_pause_until(config, 9_999_999_999)
+
+    written = sync._write_articles(
+        config, "MP_WXS_1", [make_article("r1", "标题1")]
+    )
+
+    assert written == 1
+    # 门闩必须还在
+    assert pause_until(config) == 9_999_999_999
+
+
+def test_successful_write_keeps_account_issue_while_gate_active(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """门闩还活着时，不要把 account_issue 清成空。
+
+    否则控制台显示"正常"，实际却处于停机状态，自相矛盾。
+    """
+
+    config = make_config(tmp_path)
+    seed_account(config)
+    set_pause_until(config, 9_999_999_999)
+    conn = dbmod.connect(config.paths.db_file)
+    try:
+        dbmod.set_setting(conn, "account_issue", "risk_control")
+    finally:
+        conn.close()
+
+    sync._write_articles(config, "MP_WXS_1", [make_article("r1", "标题1")])
+
+    assert pause_until(config) == 9_999_999_999
+    assert account_issue(config) == "risk_control"
+
+
+def test_expired_gate_is_not_cleared_automatically(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """门闩到期（epoch 已过）也不会被自动清 —— 必须人工 resume。
+
+    设计如此：到期只意味着"可以试了"，不代表上游真的恢复。
+    """
+
+    config = make_config(tmp_path)
+    seed_account(config)
+    set_pause_until(config, 1)  # 1970 年，早就过期了
+
+    sync._write_articles(config, "MP_WXS_1", [make_article("r1", "标题1")])
+
+    # 仍然保留原值（不会变成 "0"）
+    assert pause_until(config) == 1
+
+
+def test_resume_clears_gate_and_issue(tmp_path: Path) -> None:
+    """只有 `resume`（人工确认）能清门闩。"""
+
+    config = make_config(tmp_path)
+    seed_account(config)
+    set_pause_until(config, 9_999_999_999)
+    conn = dbmod.connect(config.paths.db_file)
+    try:
+        dbmod.set_setting(conn, "account_issue", "risk_control")
+    finally:
+        conn.close()
+
+    sync.resume(config)
+
+    assert pause_until(config) == 0
+    assert account_issue(config) == ""
+
+
+def test_successful_write_clears_issue_when_no_gate(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """没有门闩时，成功写库照旧清掉过期的 account_issue（原有行为）。"""
+
+    config = make_config(tmp_path)
+    seed_account(config)
+    conn = dbmod.connect(config.paths.db_file)
+    try:
+        dbmod.set_setting(conn, "account_issue", "auth_expired")
+    finally:
+        conn.close()
+
+    sync._write_articles(config, "MP_WXS_1", [make_article("r1", "标题1")])
+
+    assert pause_until(config) == 0
+    assert account_issue(config) == ""
+
+
+def test_paused_entry_refuses_to_fetch(tmp_path: Path, monkeypatch) -> None:
+    """门闩非 0 时，同步入口直接返回 paused，不发任何请求。"""
+
+    config = make_config(tmp_path)
+    seed_account(config)
+    set_pause_until(config, 9_999_999_999)
+
+    calls = patch_fetch(monkeypatch, [make_article("r1", "标题1")])
+    stats = sync.sync_account(config, "MP_WXS_1", store=FakeStore())
+
+    assert stats.status == "paused"
+    assert calls == []          # 关键：一次上游请求都没发
 
 
 # ---------------------------------------------------------------- 账号占位

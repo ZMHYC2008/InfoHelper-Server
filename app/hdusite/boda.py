@@ -95,6 +95,9 @@ BR_RE = re.compile(r"<br\s*/?>", re.I)
 # 分页条里的末页号
 PAGE_NO_RE = re.compile(r"""href=["'][^"']*list(\d+)\.htm["']""")
 
+# 列表页把长标题截断成 `...` / `…`（实测 www.hdu.edu.cn 的模板会这样）。
+ELLIPSIS_SUFFIXES = ("...", "…")
+
 # 正文里要跳过的东西（不是内容）
 STRIP_RE = re.compile(
     r"<(script|style)\b[^>]*>.*?</\1>",
@@ -209,6 +212,39 @@ def fetch_text(url: str, timeout: float = 20.0) -> tuple[int, str]:
     return resp.status_code, body.decode("utf-8", "replace")
 
 
+def _strip_ellipsis(text: str) -> str:
+    for suffix in ELLIPSIS_SUFFIXES:
+        if text.endswith(suffix):
+            return text[: -len(suffix)]
+    return text
+
+
+def _pick_title(visible: str, attr: str) -> str:
+    """在「可见文本」和 `title` 属性之间挑更完整的那个标题。
+
+    ## 为什么需要这个
+
+    有的博达模板（实测 `www.hdu.edu.cn`）把长标题截断成
+    `...专场演...`，完整标题只存在 `title` 属性里。
+
+    ## 为什么不能简单比长度
+
+    可见文本带 `...` 时，省略号**本身也算 3 个字符**，于是
+    「36 字的截断标题」会比「34 字的完整标题」还长，按长度比就选错了。
+    所以要先去掉省略号再比。
+    """
+
+    if not attr:
+        return visible
+    if not visible:
+        return attr
+    if visible.endswith(ELLIPSIS_SUFFIXES) and len(attr) > len(
+        _strip_ellipsis(visible)
+    ):
+        return attr
+    return visible
+
+
 def parse_list(html: str, base_url: str, limit: int = 60) -> list[SiteItem]:
     """解析列表页。
 
@@ -221,7 +257,29 @@ def parse_list(html: str, base_url: str, limit: int = 60) -> list[SiteItem]:
 
     这样做的原因：博达的模板有几十种，日期和标题的相对位置各站不同，
     但 URL 格式是 CMS 生成的，全站一致。
+
+    ## 去重时序：必须先确认标题再记 URL
+
+    有的模板（实测 `www.hdu.edu.cn/tzgg`）会给**同一条通知**放 3 个 `<a>`：
+
+    ```html
+    <a href=".../c11821a303020/page.htm" style="background:url(封面图)"></a>
+    <a href=".../c11821a303020/page.htm" title="完整标题">完整标...</a>
+    <a href=".../c11821a303020/page.htm" title="完整标题">摘要前 60 字…</a>
+    ```
+
+    第一个是封面图锚点，**没有文字**。如果先 `seen.add(url)` 再判断标题为空，
+    这个空锚点就会抢占 URL，后面两个真正带标题的锚点全被当成"重复"丢掉。
+
+    实测后果：`hdu-news`（学校办公室）页面有 13 篇通知，却只解析出 3 条
+    页脚的导航链接（"领导信箱/微信公众号/省国防科工办"）。
+
+    所以顺序必须是：**取标题 → 标题为空则跳过 → 才记录 URL**。
+
+    同 URL 重复出现时保留**第一个带标题的**锚点（顺序不变），
+    标题则用 [`_pick_title`] 在可见文本和 `title` 属性之间取更完整的。
     """
+
     out: list[SiteItem] = []
     seen: set[str] = set()
 
@@ -230,21 +288,31 @@ def parse_list(html: str, base_url: str, limit: int = 60) -> list[SiteItem]:
         url = urljoin(base_url, href)
         if url in seen:
             continue
-        seen.add(url)
 
-        title = text_of(m.group(2))
-        if not title:
-            # 标题有时只在 title 属性里
-            tm = re.search(r'title=["\']([^"\']+)["\']', m.group(0))
-            title = text_of(tm.group(1)) if tm else ""
-        if not title:
+        visible = text_of(m.group(2))
+        attr_match = re.search(r'title=["\']([^"\']+)["\']', m.group(0))
+        attr = text_of(attr_match.group(1)) if attr_match else ""
+
+        # 标题有时只在 title 属性里（锚点本身是封面图，没有文字）
+        if not visible:
+            visible = attr
+        if not visible:
             continue
+
+        # 确认是"带标题的真条目"之后才占坑，避免空标题的封面锚点挡路
+        seen.add(url)
 
         published = _date_from_url(url)
         if published is None:
             published = _date_from_context(html, m.end())
 
-        out.append(SiteItem(title=title, url=url, published_at=published))
+        out.append(
+            SiteItem(
+                title=_pick_title(visible, attr),
+                url=url,
+                published_at=published,
+            )
+        )
         if limit and len(out) >= limit:
             break
 

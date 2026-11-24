@@ -27,6 +27,7 @@ import asyncio
 import json
 import logging
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import BinaryIO
@@ -121,7 +122,54 @@ async def verify_public_endpoint(
             await client.aclose()
 
 
+class RestartBackoff:
+    """子进程重启退避。
+
+    ## 为什么需要
+
+    三个 worker（微信同步 / 官网抓取 / 控制台）原来是**固定** 5/10/5 秒重启。
+    如果崩溃原因是持续性的（配置写坏、端口被占、依赖缺失），它们会以这个
+    固定节奏无限重启：刷爆日志、反复争抢 SQLite 写锁，而且几乎没法从中断里
+    看出一句话。
+
+    改成指数退避：1 → 2 → 4 → … → `max_delay`。关键是**稳定运行一段时间后要清零**，
+    否则一次偶发崩溃会让之后的每次重启都等很久。
+
+    对齐 `_run_natapp_forever` 的既有做法（`min(backoff * 2, 60)`），
+    只是加了"稳定运行即重置"。
+    """
+
+    def __init__(
+        self,
+        *,
+        initial: float = 1.0,
+        max_delay: float = 60.0,
+        reset_after: float = 60.0,
+    ):
+        self.initial = initial
+        self.max_delay = max_delay
+        # 连续运行超过这个秒数，就认为这次启动是成功的，退避清零
+        self.reset_after = reset_after
+        self._delay = initial
+        self._started_at = 0.0
+
+    def on_started(self) -> None:
+        self._started_at = time.monotonic()
+
+    def next_delay(self) -> float:
+        """返回本次重启前该等多久，并推进退避。"""
+
+        uptime = time.monotonic() - self._started_at if self._started_at else 0.0
+        if uptime >= self.reset_after:
+            self._delay = self.initial
+
+        delay = self._delay
+        self._delay = min(self._delay * 2, self.max_delay)
+        return delay
+
+
 class Supervisor:
+
     def __init__(
         self,
         config: AppConfig,
@@ -158,6 +206,11 @@ class Supervisor:
 
         # AI 标注**不在服务端做** —— 用用户自己的 DeepSeek key 在客户端跑。
         # 服务端只提供文章来源与告知。见 docs/architecture-correction.md。
+
+        # 三个 worker 的重启退避（原来都是固定间隔，容易无限快速重启）
+        self.ingest_backoff = RestartBackoff()
+        self.site_backoff = RestartBackoff(initial=1.0, max_delay=120.0)
+        self.admin_backoff = RestartBackoff()
 
         self.publish_generation = 0
         self.publish_lock = asyncio.Lock()
@@ -224,6 +277,8 @@ class Supervisor:
         except (FileNotFoundError, OSError) as exc:
             logger.error("无法启动入库 worker：%s", exc)
             self.ingest_proc = None
+        else:
+            self.ingest_backoff.on_started()
 
     async def _monitor_ingest(self) -> None:
         while not self.shutdown_event.is_set():
@@ -235,10 +290,17 @@ class Supervisor:
             if self.shutdown_event.is_set():
                 return
 
-            logger.error("入库 worker 退出（code=%s），5 秒后重启", code)
-            await asyncio.sleep(5)
-            if self.shutdown_event.is_set():
+            delay = self.ingest_backoff.next_delay()
+            logger.error(
+                "入库 worker 退出（code=%s），%.0f 秒后重启", code, delay
+            )
+            try:
+                await asyncio.wait_for(
+                    self.shutdown_event.wait(), timeout=delay
+                )
                 return
+            except asyncio.TimeoutError:
+                pass
 
             await self._start_ingest()
 
@@ -281,7 +343,10 @@ class Supervisor:
         ]
         if self.config.hdusite.all_colleges:
             cmd.append("--all-colleges")
-            label = "全部 19 个学院"
+            # 从注册表读实际数量，不写死（学院会变，写死必然漂移）
+            from app.hdusite.sources import COLLEGE_DEPARTMENTS
+
+            label = f"全部 {len(COLLEGE_DEPARTMENTS)} 个学院"
         else:
             colleges = list(self.config.hdusite.colleges) or (
                 [self.config.hdusite.college]
@@ -309,6 +374,8 @@ class Supervisor:
         except (FileNotFoundError, OSError) as exc:
             logger.error("无法启动官网抓取 worker：%s", exc)
             self.site_proc = None
+        else:
+            self.site_backoff.on_started()
 
     async def _monitor_site(self) -> None:
         while not self.shutdown_event.is_set():
@@ -320,10 +387,17 @@ class Supervisor:
             if self.shutdown_event.is_set():
                 return
 
-            logger.error("官网抓取 worker 退出（code=%s），10 秒后重启", code)
-            await asyncio.sleep(10)
-            if self.shutdown_event.is_set():
+            delay = self.site_backoff.next_delay()
+            logger.error(
+                "官网抓取 worker 退出（code=%s），%.0f 秒后重启", code, delay
+            )
+            try:
+                await asyncio.wait_for(
+                    self.shutdown_event.wait(), timeout=delay
+                )
                 return
+            except asyncio.TimeoutError:
+                pass
 
             await self._start_site()
 
@@ -360,6 +434,8 @@ class Supervisor:
         except (FileNotFoundError, OSError) as exc:
             logger.error("无法启动控制台：%s", exc)
             self.admin_proc = None
+        else:
+            self.admin_backoff.on_started()
 
     async def _monitor_admin(self) -> None:
         while not self.shutdown_event.is_set():
@@ -371,10 +447,15 @@ class Supervisor:
             if self.shutdown_event.is_set():
                 return
 
-            logger.error("控制台退出（code=%s），5 秒后重启", code)
-            await asyncio.sleep(5)
-            if self.shutdown_event.is_set():
+            delay = self.admin_backoff.next_delay()
+            logger.error("控制台退出（code=%s），%.0f 秒后重启", code, delay)
+            try:
+                await asyncio.wait_for(
+                    self.shutdown_event.wait(), timeout=delay
+                )
                 return
+            except asyncio.TimeoutError:
+                pass
 
             await self._start_admin()
 

@@ -56,11 +56,14 @@ Gitee 是 HTTPS，不受影响。
 ## 4. 游标与去重
 
 - 每个（渠道，公众号）各存一个游标，建议用 DataStore（Preferences）或 Room。
-- 游标是 `feed.seq` 的数字，不用时间，不受手机时钟影响。
-- 收到 `new`：插入并处理。
-- 收到 `updated`：按 `article_id` 找到旧记录，重新处理并覆盖结果。
-- 收到 `removed`：按策略删除/标记。
-- **异步处理的竞态**：如果文章处理是异步的，旧任务可能在新任务之后完成，把新结果覆盖掉。用 `seq` 或 `content_hash` 做版本比较，只接受更新的结果。
+- 单来源游标是 `feed.seq` 的数字，不用时间，不受手机时钟影响；
+  跨来源（`/v1/feed`、`/v1/posts`）是 `"<sort_key>|<article_key>"` 字符串。
+- **只有 `new` 一种事件**（2026-11-23 起）。没有 `updated`、没有 `removed`。
+  抓到就不再更新，补全摘要/封面也不产生事件。
+- **异步处理的竞态**：如果文章处理是异步的，旧任务可能在新任务之后完成，把新结果覆盖掉。用 `seq` 做版本比较，只接受更新的结果。
+
+> 历史注记：早期版本有 `updated` / `removed` 事件，客户端需要处理。
+> v3 取消了这两种事件，客户端按 `article_key`（API 里的 `id`）upsert 即可。
 
 ## 5. 后台轮询
 
@@ -70,6 +73,11 @@ Android 对后台限制很严：
 - 需要更实时，用前台服务 + 通知（Android 13+ 要 `POST_NOTIFICATIONS` 权限）。
 - Doze / 厂商省电策略会延迟任务；演示项目用 WorkManager + 手动刷新就够。
 - 失败用 `BackoffPolicy.EXPONENTIAL`，不要自己写死循环。
+
+> 服务端侧节奏：微信每号默认 **360 分钟**抓一次（`next_sync_at` 到期才抓），
+> 官网 30 分钟一轮。所以客户端拉得比 15 分钟更频繁意义不大——
+> 最多每 15~30 分钟拉一次增量就够。详见
+> [`account-scheduling.md`](account-scheduling.md)。
 
 ## 6. 请求细节
 
@@ -93,10 +101,10 @@ Android 对后台限制很严：
 ## 8. 本地数据
 
 - 建议 Room：
-  - `article` 表以 `article_id` 或 URL 为唯一键；
+  - `article` 表以 `id`（= API 里的 `article_key`）为唯一键；
   - `cursor` 表以 `channel + account_key` 为唯一键；
   - 处理结果表按需设计。
-- 收到 `updated` 时用事务更新，避免半新半旧。
+- 写入用事务，避免半新半旧。
 - 清理策略：文章太多时按时间/数量裁剪，但不要删游标。
 
 ## 9. 兼容性

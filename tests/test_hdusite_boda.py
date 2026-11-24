@@ -163,6 +163,88 @@ def test_parse_list_empty_page_returns_empty():
                            "https://x.edu.cn/") == []
 
 
+# ---------------------------------------------------------------- 封面锚点抢坑
+#
+# 2026-11-24 修的真 bug：有的模板给同一条通知放 3 个 <a>（封面图空标题 /
+# 标题 / 摘要），第一位是空标题。旧代码先 `seen.add(url)` 再判标题为空，
+# 空锚点抢占 URL，后面真正的标题锚点全被当重复丢掉。
+#
+# 实测：www.hdu.edu.cn/tzgg 页面有 13 篇通知，旧代码只解析出 3 条页脚导航。
+#
+# 这里的 HTML 依据**真实页面结构**裁剪而来。
+
+COVER_THEN_TITLE_HTML = """
+<div class="news_list">
+  <div class="news_item">
+    <a href="/2026/1119/c11821a303020/page.htm"
+       style="background:url('/_upload/article/images/00/aa/cover.png') no-repeat center"></a>
+    <a href='/2026/1119/c11821a303020/page.htm' target='_blank'
+       title='2026高雅艺术进校园——浙江交响乐团“和平回响”交响音乐会专场演出'>2026高雅艺术进校园——浙江交响乐团“和平回响”交响音乐会专场演...</a>
+    <a href='/2026/1119/c11821a303020/page.htm' target='_blank'
+       title='2026高雅艺术进校园——浙江交响乐团“和平回响”交响音乐会专场演出'>2026高雅艺术进校园——浙江交响乐团“和平回响”交响音乐会专场演出将于2026年11月23日...</a>
+  </div>
+  <div class="news_item">
+    <a href="/2026/1118/c11821a302979/page.htm"
+       style="background:url('/_upload/article/images/00/bb/cover.png')"></a>
+    <a href='/2026/1118/c11821a302979/page.htm' target='_blank'
+       title='“芯承校韵，智启新声”大演说家演讲比赛总决赛活动预告'>“芯承校韵，智启新声”大演说家演讲比赛总决赛活动预告</a>
+    <a href='/2026/1118/c11821a302979/page.htm' target='_blank'
+       title='“芯承校韵，智启新声”大演说家演讲比赛总决赛活动预告'>第六届“大演说家”演讲比赛总决赛，以“芯承校韵，智启新声”为主题...</a>
+  </div>
+</div>
+"""
+
+
+def test_parse_list_cover_anchor_does_not_steal_the_url():
+    """封面图锚点（空标题）不能抢占 URL，导致真正的标题被当重复丢掉。"""
+    items = boda.parse_list(COVER_THEN_TITLE_HTML, "https://www.hdu.edu.cn/")
+    assert len(items) == 2, "每条通知应该只解析出一条，且两条都要在"
+    assert items[0].url == "https://www.hdu.edu.cn/2026/1119/c11821a303020/page.htm"
+    assert items[1].url == "https://www.hdu.edu.cn/2026/1118/c11821a302979/page.htm"
+
+
+def test_parse_list_recovers_full_title_from_attribute():
+    """可见标题被 `...` 截断时，用 title 属性还原完整标题。
+
+    注意省略号本身算 3 个字符，所以「截断后的可见文本」可能比
+    「完整标题」还长 —— 不能直接比长度。
+    """
+    items = boda.parse_list(COVER_THEN_TITLE_HTML, "https://www.hdu.edu.cn/")
+    assert items[0].title == (
+        "2026高雅艺术进校园——浙江交响乐团“和平回响”交响音乐会专场演出"
+    )
+    assert not items[0].title.endswith("...")
+
+
+def test_parse_list_keeps_visible_title_when_not_truncated():
+    """没被截断时不要被 title 属性覆盖（它可能与可见文本不同）。"""
+    items = boda.parse_list(COVER_THEN_TITLE_HTML, "https://www.hdu.edu.cn/")
+    # 第二条可见文本本来就是完整的，取它自己
+    assert items[1].title == "“芯承校韵，智启新声”大演说家演讲比赛总决赛活动预告"
+
+
+def test_parse_list_truncated_title_with_shorter_attribute():
+    """可见文本被截断、但属性并不更长时，保留可见文本（不盲目替换）。"""
+    html = (
+        '<a href="/2026/1119/c1a1/page.htm" title="短">一个很长的可见标题...</a>'
+    )
+    items = boda.parse_list(html, "https://x.edu.cn/")
+    assert len(items) == 1
+    assert items[0].title == "一个很长的可见标题..."
+
+
+def test_parse_list_still_dedupes_after_title_fix():
+    """修复不得破坏原有去重：同 URL 只出现一次，且保留第一个带标题的。"""
+    html = (
+        '<a href="/2026/1119/c1a1/page.htm"></a>'
+        '<a href="/2026/1119/c1a1/page.htm">标题</a>'
+        '<a href="/2026/1119/c1a1/page.htm">摘要文本……</a>'
+    )
+    items = boda.parse_list(html, "https://x.edu.cn/")
+    assert len(items) == 1
+    assert items[0].title == "标题"
+
+
 # ---------------------------------------------------------------- last_page_number
 
 def test_last_page_number_reads_pagination():

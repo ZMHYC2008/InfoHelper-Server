@@ -82,7 +82,7 @@ def test_public_departments_are_not_colleges():
 
 def test_college_names_unique_and_sorted():
     assert COLLEGES == sorted(set(COLLEGES))
-    assert len(COLLEGES) == 19
+    assert len(COLLEGES) == 16
 
 
 def test_exactly_one_department_per_college():
@@ -108,11 +108,41 @@ def test_no_login_required_columns():
         assert "grs.hdu.edu.cn" not in s.list_url
 
 
-def test_math_uses_fallback_column():
-    """数学学院 3041 是单篇文章页，用 3042「学子风采」。"""
-    cols = sources_for_dept("math")
-    assert len(cols) == 1
-    assert "3042" in cols[0].list_url
+def test_webvpn_only_colleges_are_excluded():
+    """数学 / 物理 / 都柏林三院只在校内网可达，公网抓不到，已移出注册表。
+
+    ## 实测依据（2026-11-24）
+
+    ```text
+    math.hdu.edu.cn/          → 302 → webvpn.hdu.edu.cn（4 KB 壳页，0 条目）
+    phy.hdu.edu.cn/tzgg/      → 302 → webvpn.hdu.edu.cn（同上）
+    ice.hdu.edu.cn/14956/     → 302 → webvpn.hdu.edu.cn（同上）
+    ```
+
+    三个学院**仍然存在**（学校机构设置页仍单列），只是独立站进了统一身份认证。
+    留着它们只会每轮白跑 3 个请求、并在控制台显示永远是 0 篇的来源。
+
+    如果以后拿到校内可访问的入口，把 Department 和 SiteSource 一起加回来，
+    并删掉这条测试。
+    """
+
+    for key in ("math", "phy", "ice"):
+        assert key not in BY_DEPT, f"{key} 还留在部门表里"
+        assert sources_for_dept(key) == [], f"{key} 还留着栏目"
+
+
+def test_every_college_department_is_reachable_shape():
+    """移除后剩下的每个学院都必须有且只有一个栏目，且 URL 是独立站。
+
+    防止将来"只删部门不删栏目"或"只删栏目不删部门"的半吊子改动 ——
+    `run_once` 会给每个 Department 建 account，即使它没有栏目，
+    那样又会长出只有账号没有内容的空来源。
+    """
+
+    for d in COLLEGE_DEPARTMENTS:
+        cols = sources_for_dept(d.key)
+        assert len(cols) == 1, f"{d.key} 应该有且只有一个栏目，实际 {len(cols)}"
+        assert cols[0].dept == d.key
 
 
 # ---------------------------------------------------------------- 订阅范围

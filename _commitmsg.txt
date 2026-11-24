@@ -1,0 +1,42 @@
+fix: 修复官网抓取漏源、风控门闩被清零、计数口径不一致
+
+数据正确性
+- boda.parse_list: seen.add(url) 移到确认标题非空之后。
+  博达部分模板给同一条通知放 3 个 <a>（封面空标题/标题/摘要），
+  空标题锚点会抢占 URL，导致真正的标题被当成重复丢弃。
+  实测 hdu-news 页面有 13 篇通知却只解析出 3 条页脚导航。
+- 新增 _pick_title: 可见文本被 "..." 截断时改用 title 属性还原完整标题；
+  比较时必须先去掉省略号（省略号本身占 3 个字符，直接比长度会选错）。
+- 移除 math/phy/ice 三个学院源：整站 302 到 webvpn，公网只能拿到空壳页。
+  三个学院本身仍存在，只是只在校内网可达，注释里记录了证据。
+
+风控保护
+- _write_articles 不再有条件的清零 risk_pause_until。
+  原实现每次写库成功都执行，而触发路径是并发（门闩建立前发出的请求
+  回来时顺手抹掉；控制台同步线程与后台循环是两个独立入口）。
+- account_issue 只在没有活跃门闩时才清，避免控制台显示"正常"但实际停机。
+
+查询口径
+- 抽出 _candidate_sql，让分页与计数共用同一份候选 SQL。
+  /v1/feed 的 total 和 /v1/posts 的 stats 改为与 items 同口径去重。
+  此前 total 是原始 COUNT(*)，同一篇博达文章进两个 account 时会偏大。
+- 新增 count_feed_by_channel。
+
+健壮性
+- 新增 RestartBackoff：三个 worker 换成指数退避重启（原为固定 5/10/5 秒），
+  稳定运行 60 秒后清零，避免持续性故障导致无限快速重启。
+- supervisor 启动日志不再写死"19 个学院"，改为从注册表读实际数量。
+
+测试（285 -> 318）
+- test_hdusite_boda: 补 5 个用例（封面锚点抢坑、标题还原、去重不回退）。
+- test_hdusite_sources: 改为 16 学院，补"WebVPN 学院已移除"约束。
+- test_feed_dedup_counts: 7 个用例，用真实跨账号重复数据钉死计数口径。
+- test_supervisor_backoff: 6 个用例（递增/封顶/重置/未到重置时间）。
+- test_sync: 补 6 个风控门闩保护用例。
+- test_client_terminal: 8 个用例（此前零覆盖）。
+
+文档
+- 全量校对 README 与 docs/，修正 30 秒轮询、body 字段、sender 对象、
+  事件类型、限流桶边界、来源数量等过期描述。
+- 5 份 wechrss 时代文档移入 docs/archive/ 并加索引。
+- 新增 docs/known-issues.md：15 项问题分级，含证据与修法。

@@ -2,6 +2,13 @@
 
 > 地址发现、查询与请求治理沿用阶段 1–4 的方案；2026-11-22 新增官网和聚合流，
 > 2026-11-23 微信抓取内化并接入本机控制台。完整现状见 [`PROJECT-STATE.md`](PROJECT-STATE.md)。
+>
+> **⚠️ 本文是"阶段 1–4 的架构说明"，不是现状文档。** 它记录了当时的链路、数据模型和
+> 协议，其中若干细节已被 v3 重构推翻（`article_key` 格式、`active` 字段、
+> `body` 列、`sender` 对象、`updated` 事件、wechrss 转发）。
+> **对现状有疑问时以 [`PROJECT-STATE.md`](PROJECT-STATE.md)、
+> [`account-scheduling.md`](account-scheduling.md)、[`decisions.md`](decisions.md) 为准。**
+> 本文中被推翻的地方已就地标注。
 
 ## 1. 项目目标
 
@@ -32,7 +39,7 @@
 ```text
 ┌──────────────────────── 你的电脑 ────────────────────────┐
 │                                                          │
-│  微信 / 官网 ─► SQLite ◄── FastAPI (127.0.0.1:8000)       │
+│  微信 / 官网 ─► SQLite ◄── FastAPI (127.0.0.1:80)         │
 │                  ▲              ▲                        │
 │                  └── supervisor ┘                        │
 │                         │ spawn                          │
@@ -121,7 +128,8 @@ natapp 的成功/失败都写在状态行里，例如：
   - 内容没变就不提交（避免提交记录刷屏）；
   - 内容变了就 PUT 新内容；
   - 冲突（409）时重新 GET 再试一次；
-  - 网络失败按退避重试，保留上一次成功发布的地址。
+  - 网络失败**只记日志、不自动重试**，等下一次 natapp `status=online` 时再发；
+  已发布的地址不会被撤销。`--force-publish` 只在启动时把 `published_key` 清一次。
 
 ### 4.6 加密模块
 
@@ -140,13 +148,21 @@ natapp 的成功/失败都写在状态行里，例如：
 
 ## 5. 数据模型
 
-- `account` 用 `(channel, account_key)` 作主键：微信键形如 `MP_WXS_<bid>`，官网键是部门标识。
-- `article` 用 `article_key = <channel>:<account_key>:<dedupe_key>` 作主键。
-  微信用微信读书的 `review_id` 去重，官网优先用博达文章 id；重复抓取不更新。
+> **2026-11-23 v3 重构后的现状。** 本节旧版描述的三段式 `article_key`、
+> `(channel, account_key)` 复合主键、`active` 字段都已作废。
+
+- `account` 用 **`account_key` 单列主键**：微信键形如 `MP_WXS_<bid>`，官网键是部门标识（`jwc`）。
+  `channel` 只是普通列，用于展示和统计，不参与唯一性。
+- `article` 用 `article_key = "<account_key>:<dedupe_key>"` 作主键（**两段式，没有 channel 前缀**）。
+  微信用微信读书的 `review_id` 去重，官网用博达文章 id `a<数字>`；重复抓取不更新。
+  `UNIQUE(account_key, dedupe_key)` 保证幂等。
 - `feed.seq` 是全库自增序号；按来源过滤后用于 `/v1/articles*` 的增量游标。
   新入库在同一事务内写文章和 `new` 事件；迁移保留原事件序号及自增上界。
-- `account.active` 表示是否启用；停用不删除历史，重新注册可恢复活跃。
-- `app_meta` 保存小型运行状态；`request_log`、`ip_ban` 支撑请求治理。
+- **没有 `active` 列**。暂停某号 = 把 `next_sync_at` 置 NULL
+  （控制台操作或迁移产生；同步层自己从不写 NULL）。
+- `article` **没有 `body` 列**：正文不落库，官网正文只用于截摘要和取封面。
+- `app_meta` 保存小型运行状态（`account_issue` / `risk_pause_until` /
+  控制台存的全局调度覆盖）；`request_log`、`ip_ban` 支撑请求治理。
 
 详细字段见 [`app/db.py`](../app/db.py) 与 [项目状态](PROJECT-STATE.md)。
 
@@ -156,19 +172,20 @@ natapp 的成功/失败都写在状态行里，例如：
 启动
  │
  ├─ 读取 data/state.json，没有就生成 service_id（UUID，之后不变）
- ├─ 启动 uvicorn（127.0.0.1:8000）
+ ├─ 启动 uvicorn（127.0.0.1:80，以 [server].port 为准）
  ├─ 启动 natapp（-authtoken=... -log=stdout）
  │
  └─ 逐行读 natapp 输出
       │
       ├─ status=online 且拿到 forwarding
       │    │
-      │    ├─ 用 {forwarding}/healthz 请求自己（3~5 秒超时，重试 3 次）
-      │    │    ├─ 200 且 service_id 一致 → 通过
-      │    │    └─ 失败/内容不对 → 不发布，等下一轮
+      │    ├─ api_base 和上次发布的一样 → **直接跳过**（在校验之前）
       │    │
-      │    ├─ api_base 和上次发布的一样 → 跳过
-      │    └─ 不一样 → 加密 → 发布到 Gitee → 记录到 state.json
+      │    ├─ 用 {forwarding}/healthz 请求自己（超时 5 秒，单轮 1 次）
+      │    │    ├─ 200 且 service_id 一致 → 通过
+      │    │    └─ 失败/内容不对 → 不发布，外层按 0/2/5/10/20/30 秒重试，最多 6 轮
+      │    │
+      │    └─ 通过 → 加密 → 发布到 Gitee → 记录到 state.json
       │
       ├─ status=reconnecting / disconnected
       │    └─ 不撤销已发布的地址，只记日志，等新的 online
@@ -261,7 +278,7 @@ GET /healthz
 {
   "ok": true,
   "service_id": "REPLACE_ME",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "time": "2026-11-06T12:34:56+08:00"
 }
 ```
@@ -278,13 +295,13 @@ X-API-Key: <key>
 ```json
 {
   "ok": true,
-  "account": { "channel": "wechat", "key": "MP_WXS_123", "name": "公众号名称" },
+  "account_key": "MP_WXS_123",
   "count": 1,
   "items": [
     {
       "seq": 1234,
       "kind": "new",
-      "article_key": "wechat:MP_WXS_123:MP_WXS_123_xxx",
+      "article_key": "MP_WXS_123:MP_WXS_123_xxx",
       "url": "https://mp.weixin.qq.com/s/...",
       "url_status": "ready",
       "title": "文章标题",
@@ -302,7 +319,11 @@ X-API-Key: <key>
 }
 ```
 
-- 返回该公众号最新的 N 篇**不同的文章**（同一篇只出现一次，取它最新的事件）。
+> **v3 更正**：外层是扁平的 `account_key` 字符串，**没有** `account` 对象；
+> `article_key` 是两段式 `"<account_key>:<dedupe_key>"`，不带 `wechat:` 前缀。
+
+- 返回该公众号**最后入库**的 N 篇不同文章（同一篇只出现一次，取它最新的事件）。
+  历史补抓进来的老文章 `seq` 更大，会排在前面——**这不是"发布时间最新"**。
 - 按 `seq` 升序返回；客户端要倒序展示自己反转。
 - `cursor` 是该公众号当前最大的 `feed.seq`。客户端存下它，之后用它做增量。
 - `has_older` 表示“还有更早的文章”。想要历史，用下面的接口从 `cursor=0` 另开一条补拉流。
@@ -322,7 +343,7 @@ X-API-Key: <key>
 ```json
 {
   "ok": true,
-  "account": { "channel": "wechat", "key": "MP_WXS_123", "name": "公众号名称" },
+  "account_key": "MP_WXS_123",
   "count": 2,
   "items": [ ... ],
   "next_cursor": 1240,
@@ -330,6 +351,8 @@ X-API-Key: <key>
   "latest_ingested_at": "2026-11-06T12:00:00+08:00"
 }
 ```
+
+> **v3 更正**：外层是扁平 `account_key`，没有 `account` 对象。
 
 - 返回 `feed.seq > cursor` 的事件，按 `seq` 升序。
 - 用 `LIMIT limit + 1` 判断 `has_more`。
@@ -350,7 +373,10 @@ Content-Type: application/json
 
 也可以传 `book_id`（纯数字或 `MP_WXS_<数字>`）代替 `link`。服务端直接注册到本地 SQLite；
 新号返回 `status="added"`，已注册返回 `status="exists"`。长链用 `__biz` 直接解析，
-短链读取文章页面；解析失败返回 400。注册不当场抓文章，由微信同步进程在后续批次处理。
+短链读取文章页面；解析失败返回 400。注册不当场抓文章。
+
+> **v3 更正**：新号的 `next_sync_at` 是 NULL，而调度只捞 `next_sync_at` 非空且到期的号，
+> 所以**它不会自动开始抓**。要手动同步一次或在控制台「账号」页填「下次抓取」时间。
 
 ### 8.5 错误约定
 
@@ -417,8 +443,9 @@ Content-Type: application/json
 
 验收：
 
-1. `python run.py` 后，`http://127.0.0.1:8000/healthz` 返回 `service_id`。
-2. natapp 上线后，`state.json` 里出现 `forwarding`。
+1. `python run.py` 后，`http://127.0.0.1:80/healthz` 返回 `service_id`（端口以 `[server].port` 为准）。
+2. natapp 上线后，`state.json` 的 `last_published.api_base` 变成公网地址
+   （`state.json` 里**没有** `forwarding` 字段，只有 `service_id` 和 `last_published`）。
 3. 通过公网地址访问 `/healthz`，`service_id` 与本地一致。
 4. Gitee（或本地文件）上的加密地址与当前一致。
 5. 杀掉 natapp 重启、地址变化后，能在 30 秒内重新发布。
@@ -520,7 +547,8 @@ uvicorn 默认信任来自 `127.0.0.1` 的代理头，所以访问日志里看�
 
 ### 14.3 动态流（`GET /v1/posts`、`GET /v1/posts/{id}`）
 
-- `id` 是文章业务键；`sender` 提供 `key/name/channel/kind/avatar_seed`。
+- `id` 是文章业务键（= `article_key`）；来源只有 `source_key`，
+  **没有 `sender` 对象**——名称/头像去 `GET /v1/accounts` 查。
 - 列表和详情均不返回正文；客户端自行抓取正文。
 - `stats` 只按渠道计数，不返回分类。
 

@@ -79,6 +79,16 @@ DEPARTMENTS: list[Department] = [
 
 # ---------------------------------------------------------------- 学院
 
+# 16 个学院的独立站点。
+#
+# ## 为什么少了 3 个（2026-11-24）
+#
+# `math`（数学科学学院）、`phy`（物理学院）、`ice`（都柏林国际学院）
+# **只在校内网可访问**，公网请求会被 302 到 `webvpn.hdu.edu.cn` 的登录壳页。
+# 详细证据见 `COLLEGE_SOURCES` 上方的注释。
+#
+# 这三个学院本身仍然存在（学校机构设置页仍单列它们），
+# 拿不到内容纯粹是**网络可达性**问题，不是撤销或合并。
 COLLEGE_DEPARTMENTS: list[Department] = [
     Department("me", "机械工程学院", "机械工程学院"),
     Department("ee", "电子信息学院", "电子信息学院"),
@@ -87,8 +97,6 @@ COLLEGE_DEPARTMENTS: list[Department] = [
     Department("computer", "计算机学院", "计算机学院"),
     Department("cybers", "网络空间安全学院", "网络空间安全学院"),
     Department("mat", "材料与环境工程学院", "材料与环境工程学院"),
-    Department("math", "数学科学学院", "数学科学学院"),
-    Department("phy", "物理学院", "物理学院"),
     Department("eco", "经济学院", "经济学院"),
     Department("mgmt", "管理学院", "管理学院"),
     Department("acc", "会计学院", "会计学院"),
@@ -98,7 +106,6 @@ COLLEGE_DEPARTMENTS: list[Department] = [
     Department("honor", "卓越学院", "卓越学院"),
     Department("pe", "体育教学部", "体育教学部"),
     Department("itmo", "圣光机联合学院", "圣光机联合学院"),
-    Department("ice", "都柏林国际学院", "都柏林国际学院"),
 ]
 
 
@@ -118,6 +125,26 @@ PUBLIC_SOURCES: list[SiteSource] = [
 ]
 
 # 各学院的栏目（每院一个）。
+#
+# ## 2026-11-24 移除 3 个学院
+#
+# `math` / `phy` / `ice` 曾在这里，现**已移除**（同时从 COLLEGE_DEPARTMENTS 移除）。
+# 实测依据：
+#
+#   math.hdu.edu.cn/            → 302 → webvpn.hdu.edu.cn（登录壳页，0 条目）
+#   phy.hdu.edu.cn/tzgg/        → 302 → webvpn.hdu.edu.cn（同上）
+#   ice.hdu.edu.cn/14956/       → 302 → webvpn.hdu.edu.cn（同上）
+#
+# 整站被学校放进了统一身份认证后面，公网只能拿到一个 4 KB 的空壳页
+# （HTTP 200，纯文本只有学院名，没有任何 `/page.htm` 条目）。
+#
+# 注意：这三个学院**并没有被撤销或合并**——学校机构设置页
+# （`www.hdu.edu.cn/jgsz/list.htm`）现在仍单列「数学科学学院」「物理学院」
+# 「都柏林电子信息工程国际学院」，只是它们的独立站只在校园网内可访问。
+# 机构设置页给的代理入口（`www.hdu.edu.cn/sxkxxy/list.htm` 等）同样只是壳页。
+#
+# 留着只会每轮白跑 3 个请求、并在控制台显示 3 个永远 0 篇的来源。
+# 如果以后能拿到校内可访问的入口，把 Department 和 SiteSource 一起加回来即可。
 COLLEGE_SOURCES: list[SiteSource] = [
     SiteSource("me", "https://me.hdu.edu.cn/12685/list.htm", 14, "通知公告"),
     SiteSource("ee", "https://ee.hdu.edu.cn/13579/list.htm", 16, "通知公告"),
@@ -126,10 +153,6 @@ COLLEGE_SOURCES: list[SiteSource] = [
     SiteSource("computer", "https://computer.hdu.edu.cn/12269/list.htm", 14, "通知公告"),
     SiteSource("cybers", "https://cybers.hdu.edu.cn/12505/list.htm", 23, "通知公告"),
     SiteSource("mat", "https://mat.hdu.edu.cn/12404/list.htm", 23, "通知公告"),
-    # 数学学院 3041 是单篇文章页，用 3042「学子风采」代替
-    SiteSource("math", "https://math.hdu.edu.cn/3042/list.htm", 14, "学子风采"),
-    # 物理学院用短路径
-    SiteSource("phy", "https://phy.hdu.edu.cn/tzgg/list.htm", 14, "通知公告"),
     SiteSource("eco", "https://eco.hdu.edu.cn/12427/list.htm", 14, "通知公告"),
     SiteSource("mgmt", "https://mgmt.hdu.edu.cn/12261/list.htm", 23, "通知公告"),
     SiteSource("acc", "https://acc.hdu.edu.cn/12448/list.htm", 14, "通知公告"),
@@ -139,8 +162,6 @@ COLLEGE_SOURCES: list[SiteSource] = [
     SiteSource("honor", "https://honor.hdu.edu.cn/12326/list.htm", 14, "通知公告"),
     SiteSource("pe", "https://pe.hdu.edu.cn/12309/list.htm", 23, "通知公告"),
     SiteSource("itmo", "https://itmo.hdu.edu.cn/12472/list.htm", 14, "通知公告"),
-    # 都柏林的 xytz 只有 2 条，用 14956「学院动态」（10 条，更新到 11-21）
-    SiteSource("ice", "https://ice.hdu.edu.cn/14956/list.htm", 10, "学院动态"),
 ]
 
 

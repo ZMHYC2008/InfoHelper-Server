@@ -1,6 +1,8 @@
 # 重构计划：自包含项目 + 浏览器控制台
 
-> 状态：**已拍板，执行中**（2026-11-23）
+> 状态：**已完成（2026-11-23）**。本文是当时的计划与拍板记录，保留作考古。
+> 计划外的变化：微信抓取从"插件包裹 wechrss"改成了**彻底内化**到 `app/wechat/`。
+> 现状见 [`PROJECT-STATE.md`](PROJECT-STATE.md)。
 > 拍板方式：4 个选择题，全部采纳推荐项。
 
 ## 1. 已拍板决策
@@ -61,7 +63,7 @@ InfoHelper/                      ← 项目根（整体可拷贝）
   - `server.py`：独立 FastAPI 应用；
   - `routes.py`：JSON 接口；
   - `tasks.py`：后台任务（触发一轮抓取，返回 task id，前端轮询）；
-  - 复用 `app.db`、`app.wechrss_client`、`app.security`、`app.hdusite`。
+  - 复用 `app.db`、`app.security`、`app.hdusite`（`app.wechrss_client` 后来被内化删除）。
 - 前端 `web/`：`index.html` + `app.js` + `style.css`，原生 `fetch`，离线可用。
 - MVP 页面：
 

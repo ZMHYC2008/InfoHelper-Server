@@ -5,8 +5,25 @@ r"""示例终端轮询器：把 `/v1` 接口走一遍。
 1. 通过 `client.resolver` 读 Gitee → 解密 → 校验 `/healthz`，拿到 `api_base`；
 2. 第一次运行：调 `/v1/articles/latest` 建立游标；
 3. 之后每次：调 `/v1/articles?cursor=...` 拉增量；
-4. 按 `article_id` 在本地 JSON 里 upsert，打印新增/变更的标题和链接；
+4. 按 `article_key` 在本地 JSON 里 upsert，打印新增的标题和链接；
 5. 只保存元数据和链接，不抓正文。
+
+## 字段名（2026-11-24 修正）
+
+服务端 v3 把身份的对外字段统一成了：
+
+| 位置 | 字段 | 说明 |
+|---|---|---|
+| 响应外层 | `account_key` | 扁平字符串，**没有** `account` 对象 |
+| 每个 item | `article_key` | `"<account_key>:<dedupe_key>"`，**没有** `article_id` |
+
+早期版本这里读的是 `data["account"]["key"]` 和 `item["article_id"]`，
+全都取到 `None`，于是所有文章都落在 key `"None"` 上、"新增/更新"判定失效。
+
+## 只有 `new`
+
+文章抓到就不再更新，补全摘要/封面也不产生事件 —— 没有 `updated`、没有 `removed`。
+所以本地记录一旦写入就不会再变；`existing` 只是用来区分"这条以前见过没有"。
 
 真实终端应该把状态存进 SQLite/DataStore，并按 UI 需要倒序展示；
 这里用 JSON 只是为了演示协议和游标推进。
@@ -15,6 +32,9 @@ r"""示例终端轮询器：把 `/v1` 接口走一遍。
 
     .\.venv\Scripts\python -m client.terminal --account 杭电学生 --limit 5 --once
     .\.venv\Scripts\python -m client.terminal --account MP_WXS_3073501248 --loop --interval 30
+
+> 服务端微信侧默认每号 360 分钟才抓一次，`--interval 30` 只是演示轮询，
+> 实际部署没必要拉这么频繁。
 """
 
 from __future__ import annotations
@@ -82,7 +102,6 @@ class Terminal:
             key,
             {"cursor": None, "account_key": None, "articles": {}},
         )
-
     # ---------- 请求 ----------
 
     def _request(self, path: str, params: dict[str, Any]) -> dict[str, Any]:
@@ -154,15 +173,21 @@ class Terminal:
                 data = self._sync_latest(entry)
                 mode = "latest"
 
-        account = data.get("account") or {}
-        entry["account_key"] = account.get("key")
+        account_key = data.get("account_key")
+        entry["account_key"] = account_key
 
         items = data.get("items") or []
         for item in items:
-            article_id = str(item.get("article_id"))
-            existed = article_id in entry["articles"]
-            entry["articles"][article_id] = item
-            label = "更新" if existed else "新增"
+            # v3：字段名是 `article_key`（不是 `article_id`）。
+            # 拿不到就别硬塞一个 "None" 进去，否则所有文章会挤在同一个 key 上。
+            article_key = item.get("article_key")
+            if not article_key:
+                print(f"[跳过] 这条没有 article_key：{item.get('title')!r}")
+                continue
+
+            existed = article_key in entry["articles"]
+            entry["articles"][article_key] = item
+            label = "已存在" if existed else "新增"
             print(
                 f"[{label}] seq={item.get('seq')} "
                 f"kind={item.get('kind')} "
@@ -173,7 +198,7 @@ class Terminal:
         self._save_state()
         print(
             f"[客户端] {mode}：收到 {len(items)} 条，"
-            f"游标={entry['cursor']}，账号={entry.get('account_key')}"
+            f"游标={entry['cursor']}，账号={account_key}"
         )
         return len(items)
 

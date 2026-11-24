@@ -33,9 +33,21 @@
 - 发现层：Gitee 公开仓库 + AES-256-GCM 加密地址。
 - 鉴权：共享 API key（演示项目定位）。
 - 数据：单库逻辑分区；`account` / `article` / `feed` 三张表。
-- 游标：`feed.seq`，不使用时间戳。
-- 事件：`new` / `updated` / `removed`。
-- 客户端：默认 Python 示例；每个公众号独立游标；按 `article_id` upsert。
+- 身份：`account_key` 单列主键；`article_key = "<account_key>:<dedupe_key>"`。
+- 游标：单来源用 `feed.seq`（数字）；跨来源聚合用
+  `(sort_key, article_key)` 复合游标（`sort_key = COALESCE(published_at, first_seen_at)`）。
+- 事件：**新代码只产生 `new`**。抓到不再更新，没有 `removed`。
+  库里残留 251 条 `updated`（v3 重构前的历史数据），客户端按
+  `article_key` upsert 即可同时兼容两者。
+- 正文：**服务端不存**（`body` 列已删）；客户端自己抓。
+- 抓取节奏：每号 `next_sync_at` 到期调度，默认 360 分钟；
+  微信 worker 每 60 秒做一次本地检查，不是轮询上游。
+- 客户端：安卓 KMP（`E:\my_project\InfoHelper\AndroidAPP`），
+  按 `id`（= `article_key`）upsert。
+
+> 历史注记：项目早期确实是 `new`/`updated`/`removed` 三种事件、按自增
+> `article_id` upsert、由 wechrss 负责抓取。这些都在 2026-11-23 的 v3 重构中
+> 取消了，详见 [`decisions.md`](decisions.md) 的 ADR-006 / ADR-011 / ADR-014。
 
 ## 五、验收方式
 

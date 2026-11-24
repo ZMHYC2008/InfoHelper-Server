@@ -1,11 +1,13 @@
 # InfoHelper 项目状态（压缩版）
 
-> 更新：2026-11-23（微信抓取内化）
+> 更新：2026-11-23（微信抓取内化 + 文档全面校对）
 > 用途：上下文压缩后的交接文档。新会话**先读这份**，再按需读
-> [`responsibilities.md`](responsibilities.md) → [`architecture-correction.md`](architecture-correction.md) → [`hdusite.md`](hdusite.md)。
+> [`known-issues.md`](known-issues.md) → [`responsibilities.md`](responsibilities.md)
+> → [`hdusite.md`](hdusite.md)。
 >
 > 注意：`README.md`、[`architecture.md`](architecture.md) 只写到阶段 4（11/07），
 > 微信内化、官网渠道、`/v1/feed`、`/v1/posts` 以本文为准。
+> 废弃的 wechrss 系列文档已移到 [`archive/`](archive/)。
 
 ## 1. 目标与分层
 
@@ -29,9 +31,8 @@
 ## 2. 链路
 
 ```text
-微信：app/sync（30s）──────► WeRead API（app/wechat 协议层）
-                              │
-官网：app/hdusite（30min）──► 博达站点（HTTP）
+微信：app/sync（每 60s 本地到期检查）──────► WeRead API（app/wechat 协议层）
+官网：app/hdusite（1800s 一轮）────────────► 博达站点（HTTP）
                               │
                               ▼
                本地 SQLite data/info.db
@@ -44,8 +45,12 @@
 Gitee 公告栏 endpoint.json（AES-256-GCM，只放 api_base）
 ```
 
-`run.py` 的 supervisor 统一管理：微信同步 / 官网抓取 / 本地服务 / natapp / 地址发布。
+`run.py` 的 supervisor 统一管理：微信同步 / 官网抓取 / 本地服务 / 控制台 / natapp / 地址发布。
 **没有 wechrss 进程、没有 Scheduler、没有自动补全 worker。**
+
+> 注意节奏：微信**不是**「30 秒轮询」。`run_forever` 每 60 秒只做一次纯本地的
+> `next_sync_at <= now` 检查，只有到期的号才发出站请求；每号默认周期 360 分钟。
+> 详见 [`account-scheduling.md`](account-scheduling.md)。
 
 ## 3. 关键文件
 
@@ -106,25 +111,35 @@ app_meta(key TEXT PRIMARY KEY, value TEXT)   -- account_issue / risk_pause_until
 request_log(...) / ip_ban(...)               -- 阶段 4，不变
 ```
 
-- **身份**：`account_key`（稳定业务键：微信 `MP_WXS_<bid>`、官网部门 `jwc`）；
-  文章用 `article_key`。**没有自增 id 对外**。
+- **身份**：`account_key`（**单列主键**，稳定业务键：微信 `MP_WXS_<bid>`、官网部门 `jwc`）；
+  文章用 `article_key = "<account_key>:<dedupe_key>"`（**不含 channel**）。
+  **没有自增 id 对外**。
 - **抓取控制**：
   - `next_sync_at` 到点尝试一次；NULL = 暂停/不抓。
+    **注意：新注册的号 `next_sync_at` 是 NULL，不会自动开始抓**，
+    要先手动同步一次或在控制台填「下次抓取」。
   - `sync_interval_minutes`：0 = 继承全局 `[sync].default_interval_minutes`（默认 360）。
   - `quiet_hours`：空 = 继承全局 `[sync].quiet_hours`；支持跨午夜。
-  - `last_status`：ok / risk_control / auth_expired / error。
-  - 全局门闩 `app_meta.risk_pause_until` 非 0 时整段不探测，人工 `--resume`。
+  - `last_status`：ok / risk_control / auth_expired / error / **paused**。
+  - 全局门闩 `app_meta.risk_pause_until`（epoch 秒）非 0 时整段不探测，人工 `--resume`。
+    门闩**不改变任何 `next_sync_at`**，解除后该号仍要等到原定时间。
 - `dedupe_key`：微信 = `review_id`（微信读书的内部 ID，不是微信的 mid）；
   官网 = 博达文章 id `a<数字>`（跨栏目稳定）。
 - `url`：长链优先，入库前归一化——只保留 `__biz, mid, idx, sn`，
-  丢弃 `chksm/scene/from/...` 跟踪参数。短链拿不到（见第 7 节实测）。
-- `summary`：微信 = `mpInfo.content`（通常几十字）；官网 = 正文前 80 字。
+  丢弃 `chksm/scene/from/...` 跟踪参数（缺 `chksm` 时补 `0`，见第 7 节实测）。
+- `summary`：微信 = `mpInfo.content`（通常几十字）；官网 = 正文前 80 字（在自然边界断开）。
 - `summary_status` / `url_status`：只用于控制台手动补全筛缺，
   **不跑自动补全 worker**。
-- 文章**只发 `new`**：抓到就不再更新，所以没有 `updated` 事件、没有
+- 文章**只发 `new`**：抓到就不再更新，所以没有 `updated` / `removed` 事件、没有
   `author/read_num/like_num/last_seen_at/updated_at/body` 这些列。
+  **正文不落库**（11/23 已删 `body` 列）：官网正文只用来截摘要和取封面，用完即丢。
+  > ⚠️ **历史残留**：库里还有 **251 条 `kind='updated'`** 的事件，
+  > 全部产生于 2026-11-06 ~ 11-21（v3 重构之前），之后不再产生。
+  > 它们仍会通过 `/v1/articles` 返回，但对应的文章都还在，
+  > 客户端按 `article_key` upsert 即可（和 `new` 处理方式完全一样，
+  > 不会产生重复条目）。新代码路径永远只写 `new`。
 
-**残留表**（无代码读写，待清理）：`annotation`、`memory`（AI 放服务端时的实验数据）。
+**残留表**（无代码读写，待清理）：`annotation`（0 行）、`memory`（3 行实验数据）。
 
 ## 5. `/v1` 接口
 
@@ -133,15 +148,15 @@ request_log(...) / ip_ban(...)               -- 阶段 4，不变
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/healthz` | 健康检查，返回 `service_id` |
+| GET | `/healthz` | 健康检查，返回 `service_id`（**不需要 API key**） |
 | POST | `/v1/accounts` | 注册公众号（内化：`book_id` 规范化 / `link` 解析），幂等 |
-| GET | `/v1/articles` | 单来源增量：`feed.seq > cursor` |
-| GET | `/v1/articles/latest` | 单来源首次订阅：最新 N 篇 + 当前 seq |
-| GET | `/v1/feed` | 跨来源聚合：`(published_at, article_key)` 复合游标 |
-| GET | `/v1/posts` | 动态流：`id` + `source` |
+| GET | `/v1/articles` | 单来源增量：`feed.seq > cursor`；超上界 → `410 cursor_gone` |
+| GET | `/v1/articles/latest` | 单来源首次订阅：**最后入库**的 N 篇 + 当前 seq |
+| GET | `/v1/feed` | 跨来源聚合：`(sort_key, article_key)` 复合游标 |
+| GET | `/v1/posts` | 动态流：`id` + `source_key` |
 | GET | `/v1/posts/{article_key}` | 单条动态（不含正文） |
 | GET | `/v1/accounts` | **账号清单**：key/kind/name/avatar_url/articles/周期/最近与下次同步 |
-| GET | `/v1/sources` | 官网 3 个校级部门 + 19 个学院 |
+| GET | `/v1/sources` | 官网 19 个部门（3 校级 + 16 学院）清单 |
 
 item 结构（`/v1/posts`）：
 
@@ -152,22 +167,30 @@ item 结构（`/v1/posts`）：
   "kind": "article",
   "title": "...", "summary": "...", "cover_url": "...",
   "url": "https://mp.weixin.qq.com/s?__biz=...&mid=...&idx=...&sn=...",
+  "url_status": "ready",
   "published_at": "2026-11-06T12:39:24+08:00",
   "cursor": "2026-11-06T12:39:24+08:00|MP_WXS_3073501248:..."
 }
 ```
 
 - 文章只留唯一指向 `id`；来源只有 `source_key`，名称/图标去 `/v1/accounts` 查。
-- 没有 `article_id` / `review_id`。
+- 没有 `article_id` / `review_id`，也**没有 `sender` 对象**（旧文档的说法已作废）。
 - `/v1/articles` 的 item 仍带 `seq`，外层只给 `account_key`。
-- `/v1/posts` 列表不返回正文；正文由客户端抓。
+- `/v1/posts` 列表和详情都不返回正文；正文由客户端抓。
+- `/v1/posts` 的 `stats` 是**全库**按渠道计数，不随 `channel`/`account` 参数变化。
+- `/v1/feed` 的 `total` 是**未去重**条数，且只在「不传 account」或「传多个」
+  时才做跨来源去重。
 
-## 6. 当前状态（2026-11-23 22:40）
+## 6. 当前状态（2026-11-23 23:2x）
 
-- 数据库（v3）：**30 account / 859 article / 1110 feed**；官网 630（含全部 19 个学院 +
-  3 个校级部门，25 个来源），微信 229。`feed.seq` 原值保留。
+- 数据库（v3）：**27 account / 877 article / 1128 feed**；
+  官网 19 个部门（3 校级 + 16 学院）/ 648 篇，微信 8 个号 / 229 篇。
+  `feed.seq` 原值保留。
+- 2026-11-24 清理：删掉 `math`/`phy`/`ice` 三个空 account（0 篇）
+  和 `hdu-news` 的 3 条页脚导航（领导信箱/微信公众号/省国防科工办）。
+  现在**代码注册表与数据库完全一致**，没有 0 篇文章的 site account。
 - 微信内化完成：`app/wechat/` + `app/sync.py`，wechrss 进程/DB/ingest/enrich 全部移除。
-- 测试：**285 passed**。
+- 测试：**318 passed**（2026-11-24）。
 - **服务在跑**：supervisor 于 22:22:29 重启（最新代码），
   `http://127.0.0.1/healthz` 与 `http://127.0.0.1:8001/` 均 200，
   natapp `http://j33634bb.natappfree.cc` 在线。
@@ -184,18 +207,30 @@ item 结构（`/v1/posts`）：
   设置 / 请求治理 / 日志 / 配置；全局周期与禁止时段在「设置」，
   每号周期/时段/下次抓取在「账号」；说明见
   [`account-scheduling.md`](account-scheduling.md)（控制台 `/docs/...` 可读）。
-- **客户端契约在服务端**：`docs/android-kmp-terminal-guide.md` 已更新到
-  `id` + `source_key` + `GET /v1/accounts`；`AndroidAPP` 仓库没有动。
+- **客户端契约**：契约文档在 **`AndroidAPP/docs/contracts/content.md`**（不在本仓库）；
+  本仓库的 [`android-kmp-terminal-guide.md`](android-kmp-terminal-guide.md) 已更新到
+  `id` + `source_key` + `GET /v1/accounts`；`AndroidAPP` 代码**还没改**。
 - **抓取控制（v3）**：账号 `next_sync_at` + `sync_interval_minutes` +
   `quiet_hours`；0/空表示继承全局 `[sync]` 默认（周期 360、时段空）。
   `run_forever` 每 60s 只做本地到期检查，只同步 due 的号；官网走独立 worker。
-- **微信风控（2026-11-23）**：完整分析见 [`wechat-risk-analysis.md`](wechat-risk-analysis.md)。
-  - 根因是**调度**：原来每 30s 全量扫所有号，风控后退避 5s→600s 继续打；
+- **微信风控（2026-11-23）**：根因分析见
+  [`archive/wechat-risk-analysis.md`](archive/wechat-risk-analysis.md)（结论仍成立，
+  但对代码现状的描述已过期）。
+  - 根因是**调度**：内化早期版本每 30s 全量扫所有号，风控后退避 5s→600s 继续打；
     wechrss 是"每源 6 小时 + 风控后持久停机"。
   - 持久停机门闩 `app_meta.risk_pause_until`（当前到 2026-11-24 03:11），
     后台/控制台/CLI 全部共享；期间不发任何出站请求。
   - 风控暂停 `risk_pause_seconds = 21600`；429 会读 `Retry-After`。
   - 确认上游恢复后，用 `python -m app.sync --resume` 或控制台「解除暂停」。
+- **官网渠道的已知数据问题**（2026-11-23 排查）：
+  - `hdu-news`（学校办公室）库里只有 3 条，而且是 2017/2024 的导航链接——
+    这是 `boda.parse_list` 的**去重时序 bug**：`seen.add(url)` 发生在
+    「空标题则跳过」之前，博达列表里每篇通知有 3 个 `<a>` 指向同一 URL，
+    第一个是封面图（空标题）先把 URL 占住，真正带标题的 `<a>` 反被当成重复跳过。
+    页面实有 13 篇（10 篇是 2026 年），当前只解析出 3 篇。
+  - `math` / `phy` / `ice` 三个学院是 0 篇：整站已迁进 WebVPN / 统一身份认证，
+    公网只能拿到登录壳页（`math`/`phy` 已重组为「理学院」`cos.hdu.edu.cn`）。
+    这不是栏目配错，也不是解析失败。
 
 ## 7. 微信内化：为什么、怎么做的
 
@@ -215,7 +250,9 @@ wechrss 4.2.0 是完整 Flask 应用（Web UI + Scheduler + RSS/webhook/OPML/过
 ### 限速
 
 `PolicyLimiter` 保留"最小间隔串行"的能力，默认 2 秒（防封号），
-由 `[wechrss].request_interval_seconds` 配置；`min_interval` 的自动抬升被忽略。
+由 `[wechrss].request_interval_seconds` 在**启动时读一次**；配置层强制下限 2.0。
+`set_interval` 目前没有任何调用方，`min_interval` 的 setter 是空操作——
+**改限速只能改配置再重启 worker**，控制台改不了。
 
 ### 短链 vs 长链（实测结论）
 
@@ -227,12 +264,40 @@ wechrss 4.2.0 是完整 Flask 应用（Web UI + Scheduler + RSS/webhook/OPML/过
 
 ## 8. 已知问题与残留
 
-1. `external/wechrss/`（含 `.venv`/`data`）仍在，仅作对照；`config.toml` 里
-   `root/python/db/web_app/plugin_entry` 字段已无运行时作用，待清理。
-2. `annotation` / `memory` 表仍在（3 行实验数据），无代码读写。
-3. `tools/e2e_posts.py` 等过程脚本会因字段变化过期，以本文/数据库为准。
-4. 子进程日志（`sync.log` / `hdusite.log`）仍是 GBK；`supervisor.log` 是 UTF-8。
-5. 微信登录态失效，需要扫码（`app.sync --login`）。
+> **完整清单（含原因、证据、修法方向）见 [`known-issues.md`](known-issues.md)。**
+> 这里只列摘要。
+
+**2026-11-24 已修（7 项）**：
+
+1. `boda.parse_list` 去重时序 bug → `hdu-news` 从 3 条导航垃圾变 19 篇真实通知。
+2. `math`/`phy`/`ice` 三个 WebVPN 学院源已移除（19 → 16 学院）。
+3. `client/terminal.py` 字段名（`account_key` / `article_key`）+ 8 个测试。
+4. 数据库清理（3 个空 account + 3 条页脚导航），代码与数据完全一致。
+5. `/v1/feed` `total` 与 `/v1/posts` `stats` 改为与 `items` 同口径。
+6. `_write_articles` 不再清零风控门闩（「必须人工确认」现在是真保证）。
+7. 三个 worker 换成指数退避重启（`RestartBackoff`，稳定运行 60 秒后清零）。
+
+**仍未处理**：
+
+8. `upsert_account` 冲突时会改 `channel`（潜在，key 空间不重叠，暂无风险）。
+9. 配置类型校验会吃掉 `bool`（`port = true` 被当成 1）。
+10. 非数字配置抛裸 `ValueError` 而非 `ConfigError`（报错不友好）。
+11. 控制台不挂安全中间件（只绑回环时可接受，对外开要加 token）。
+12. 控制台头像端点只做正则 + `is_file()`，没有 `resolve()` 父目录校验。
+13. `list_site_sources` 的 N+1 子查询、`select_feed_events` 索引利用不上（低）。
+14. `unknown_college` 是死代码。
+
+**残留**：
+
+15. `external/wechrss/`（约 153 MB / 2073 文件）仍在，仅作对照；
+    `config.toml` 里 `root/python/db/web_app/plugin_entry/integration_token`
+    已无运行时作用，可以删。
+16. `annotation`（0 行）/ `memory`（3 行）表仍在，无代码读写。
+17. `tools/` 下 6 个过程脚本已跑不通（`no such column: a.id` 等）——见 README。
+18. 子进程日志（`sync.log` / `hdusite.log` / `admin.log`）是 GBK；`supervisor.log` 是 UTF-8。
+19. 微信登录态会失效，需要扫码（`app.sync --login`）。
+10. `[wechrss].ingest_interval_seconds`（必填）和 `sync_interval_seconds`
+    是**死配置**，没有任何运行时作用。
 
 ## 8.5 浏览器控制台（2026-11-23 完成）
 
@@ -240,11 +305,15 @@ wechrss 4.2.0 是完整 Flask 应用（Web UI + Scheduler + RSS/webhook/OPML/过
 - supervisor 会自动拉起（日志 `logs/admin.log`）。
 - 后端 `app/admin/server.py`；前端 `web/index.html` + `app.js` + `style.css`
   （原生 JS、无构建、无 CDN）。
-- 页面：总览 / 文章（全字段 + 单条/批量补全）/ 账号 / 抓取与扫码登录 /
-  请求治理 / 日志 / 配置。
+- 页面（8 个）：总览 / 账号 / 文章（全字段 + 单条/批量补全）/
+  抓取与登录 / 设置 / 请求治理 / 日志 / 配置。
 - 账号页显示：头像、周期（继承/自定义）、禁止时段（继承/自定义）、
   下次抓取、上次状态；可直接改周期和时段。
 - 同步是后台任务（`/api/sync/status` 轮询）；风控暂停期所有入口 409。
+- **控制台不挂安全中间件**：不写 `request_log`、不限流、不封禁、无鉴权。
+  只绑回环时这是可接受的；要对外开必须先加 token。
+- `/docs/{文件名}` 只能读 `docs/` 下**单层**的 `.md` 文件
+  （`docs/archive/` 里读不到）。
 
 ## 9. 常用命令
 
@@ -264,10 +333,11 @@ wechrss 4.2.0 是完整 Flask 应用（Web UI + Scheduler + RSS/webhook/OPML/过
 
 ## 10. 下一步
 
-1. 控制台浏览器验收（总览/文章/补全/登录/同步/请求/日志；后台同步与隧道卡片）。
-2. 客户端按 `docs/contracts/content.md` 的新契约改代码：`id` + `source`，
-   本地主键从 `(accountKey, reviewId)` 改为 `id`（文档已更新，代码待改）。
-3. 验证通过后删除 `external/wechrss`（配置已瘦身，只剩 4 个字段）。
+1. 修 `boda.parse_list` 的去重时序 bug（影响 `hdu-news` 及其它同模板站点）。
+2. 处理 3 个空学院源：摘掉 `math`/`phy`/`ice`，新增「理学院」`cos.hdu.edu.cn/12358`。
+3. 客户端按 `AndroidAPP/docs/contracts/content.md` 的新契约改代码：
+   `id` + `source_key`，本地主键从 `(accountKey, reviewId)` 改为 `id`（服务端已完成）。
+4. 验证通过后删除 `external/wechrss`。
 
 ## 11. 安全边界（演示项目）
 
