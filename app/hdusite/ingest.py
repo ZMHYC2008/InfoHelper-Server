@@ -36,7 +36,14 @@ import time
 from dataclasses import dataclass
 from urllib.parse import urljoin
 
-from app.db import connect, init_db, now_iso, upsert_account, upsert_article
+from app.db import (
+    connect,
+    get_setting,
+    init_db,
+    now_iso,
+    upsert_account,
+    upsert_article,
+)
 from app.hdusite import boda
 from app.hdusite.sources import (
     ALL_DEPARTMENTS,
@@ -53,6 +60,11 @@ MAX_PAGES = 2
 
 # 连续多少条已在库就提前停止本轮
 STOP_AFTER_SEEN = 5
+
+# 控制台可调的全局抓取周期（秒）。官网是整站一轮，不按部门单独排期。
+INTERVAL_SETTING_KEY = "hdusite_interval_seconds"
+INTERVAL_MIN = 60
+INTERVAL_MAX = 86400      # 一天；再长不如关掉
 
 ARTICLE_ID_RE = re.compile(r"/c\d+(a\d+)/page\.htm")
 IMG_SRC_RE = re.compile(r"""<img\b[^>]+src=["']([^"']+)["']""", re.I)
@@ -400,20 +412,79 @@ def ensure_accounts(db_file) -> int:
     return created
 
 
+def read_interval_override(db_file) -> int | None:
+    """读控制台设置的官网抓取周期（秒）；没设置或值非法时返回 None。"""
+
+    conn = connect(db_file)
+    try:
+        raw = get_setting(conn, INTERVAL_SETTING_KEY, "")
+    finally:
+        conn.close()
+
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return None
+    if INTERVAL_MIN <= value <= INTERVAL_MAX:
+        return value
+    return None
+
+
 def run_forever(
     db_file,
-    interval_seconds: int,
+    interval_seconds: int | None = None,
     college: str | None = None,
     colleges: list[str] | None = None,
+    fallback_interval: int = 1800,
 ) -> None:
+    """持续抓取。
+
+    ## 间隔从哪来
+
+    官网是**整站一轮扫所有部门**，不像微信那样每个号独立排期。
+    所以周期只有一个，取值顺序：
+
+    ```text
+    --interval（显式传）  >  app_meta.hdusite_interval_seconds（控制台设置的）
+                        >  fallback_interval（[hdusite].interval_seconds）
+    ```
+
+    控制台改的是 `app_meta` 那个键。为了让它**不用重启就生效**，
+    这里每轮重读，而且睡眠切成 30 秒一小段——否则改完要等满一个周期
+    （默认 30 分钟）才看得见。
+    """
+
     backoff = 5
     while True:
         try:
             stats = run_once(db_file, college=college, colleges=colleges)
             logger.info("官网入库完成：%s", stats.summary())
             backoff = 5
-            time.sleep(interval_seconds)
+            _sleep_interval(db_file, interval_seconds, fallback_interval)
         except Exception as exc:  # noqa: BLE001
             logger.error("官网入库失败：%s；%d 秒后重试", exc, backoff)
             time.sleep(backoff)
             backoff = min(backoff * 2, 600)
+
+
+def _sleep_interval(
+    db_file,
+    fixed: int | None,
+    fallback: int,
+) -> None:
+    """睡到下一个周期；期间分段重读设置，改了能较快生效。"""
+
+    if fixed is not None:
+        time.sleep(fixed)
+        return
+
+    total = read_interval_override(db_file) or fallback
+    slept = 0.0
+    while slept < total:
+        chunk = min(30.0, total - slept)
+        time.sleep(chunk)
+        slept += chunk
+        new_total = read_interval_override(db_file) or fallback
+        if new_total != total:
+            total = new_total
+            logger.info("官网抓取周期已更新为 %d 秒", total)

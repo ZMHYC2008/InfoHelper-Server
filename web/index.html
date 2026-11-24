@@ -57,7 +57,7 @@
     <article class="card">
       <h3>账号列表</h3>
       <p id="accounts-defaults" class="small">周期／时段留空 = 继承全局。</p>
-      <p class="small">下次抓取采用北京时间（UTC+08:00），留空则暂停该微信号的自动抓取。官网由独立任务按固定周期抓取。<a href="/docs/account-scheduling.md" target="_blank" rel="noopener">账号调度说明 ↗</a></p>
+      <p class="small">微信：下次抓取用北京时间（UTC+08:00），留空保持当前排期，勾「暂停」才停止自动抓取。官网：跟随「设置」里的全局周期，不能按部门单独设。<a href="/docs/account-scheduling.md" target="_blank" rel="noopener">账号调度说明 ↗</a></p>
       <div class="table-wrap"><table>
         <thead><tr><th>头像</th><th>渠道／类型</th><th>账号</th><th>名称</th><th>周期（分钟）</th><th>禁止时段</th><th>下次抓取</th><th>上次尝试</th><th>文章数</th><th>创建时间／操作</th></tr></thead>
         <tbody id="account-rows"></tbody>
@@ -110,11 +110,12 @@
     <div class="page-heading"><div><h2>设置</h2><p>修改微信抓取的全局默认策略，不改写配置文件。</p></div></div>
     <div class="grid panels">
       <article class="card">
-        <h3>全局抓取策略</h3><p class="small">未自定义的微信账号会继承这些设置。保存后在计算下次排期时生效，不改写已保存的排期。</p>
+        <h3>全局抓取策略</h3><p class="small">微信：未自定义的账号会继承这里的周期和禁止时段。官网：整站一轮扫所有部门，只有一个全局周期。保存后不改写配置文件。</p>
         <form id="settings-form" class="fields">
-          <label>抓取周期（分钟）<input type="number" id="settings-interval" min="60" max="10080" step="1" required></label>
-          <label>禁止时段（北京时间）<input id="settings-quiet" placeholder="例如 23:00-07:00" required></label>
+          <label>微信抓取周期（分钟）<input type="number" id="settings-interval" min="60" max="10080" step="1" required></label>
+          <label>微信禁止时段（北京时间）<input id="settings-quiet" placeholder="例如 23:00-07:00" required></label>
           <label class="checkbox"><input id="settings-unrestricted" type="checkbox">不限制抓取时段</label>
+          <label>官网抓取周期（分钟）<input type="number" id="settings-site-interval" min="1" max="1440" step="1" required></label>
           <p class="small" id="settings-defaults"></p>
           <div class="toolbar"><button class="primary" id="settings-save" disabled>保存设置</button><button type="button" id="settings-reset" disabled>恢复默认</button></div>
         </form>

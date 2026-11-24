@@ -39,10 +39,26 @@ function setMessage(sel, text, isError = false) {
   el.classList.toggle("error", isError);
 }
 
+/* 统一的时间显示。
+ *
+ * 为什么不用 toLocaleString()：
+ * 它跟随浏览器 locale，中文环境输出 `2026/11/24 00:00:00` —— 满屏斜杠+秒，
+ * 而且官网文章只有日期（时间恒为 00:00:00），看起来特别吵。
+ *
+ * 这里固定成 `YYYY-MM-DD HH:MM`；时间正好是 00:00 时只显示日期。
+ * 不依赖 locale，跨浏览器一致。
+ */
 function fmtDate(value) {
   if (!value) return "—";
-  const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? value : date.toLocaleString();
+  const date = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(date.getTime())) return String(value);
+
+  const pad = (n) => String(n).padStart(2, "0");
+  const ymd = `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+  const hm = `${pad(date.getHours())}:${pad(date.getMinutes())}`;
+
+  // 只有日期没有时间（官网文章就是这样）→ 不显示 00:00
+  return hm === "00:00" ? ymd : `${ymd} ${hm}`;
 }
 
 /* ---------------------------------------------------------------- 导航 */
@@ -162,11 +178,13 @@ async function loadTunnel() {
 
 /* ---------------------------------------------------------------- 账号 */
 
-function accountRow(item, defaults) {
+function accountRow(item, defaults, siteSeconds) {
   const isWechat = item.channel === "wechat";
   const nextValue = item.next_sync_at
     ? item.next_sync_at.slice(0, 16)
     : "";
+  // 官网没有单号周期，显示实际生效的全局周期（分钟）
+  const siteMinutes = Math.round((siteSeconds || 1800) / 60);
   return `
     <tr>
       <td>${item.avatar_url ? `<img class="avatar" src="${esc(item.avatar_url)}" alt="">` : "—"}</td>
@@ -174,21 +192,31 @@ function accountRow(item, defaults) {
       <td class="mono">${esc(item.account_key)}</td>
       <td>${esc(item.display_name)}</td>
       <td>
-        <input type="number" min="0" max="10080" value="${esc(item.sync_interval_minutes)}"
-               data-field="interval" style="width:80px" ${isWechat ? "" : "disabled"}>
-        <div class="small">${item.sync_interval_minutes > 0 ? "自定义" : `继承 ${esc(defaults.default_interval_minutes)}`}</div>
+        ${
+          isWechat
+            ? `<input type="number" min="0" max="10080" value="${esc(item.sync_interval_minutes)}"
+                     data-field="interval" style="width:80px">
+               <div class="small">${item.sync_interval_minutes > 0 ? "自定义" : `继承 ${esc(defaults.default_interval_minutes)}`}</div>`
+            : `<span class="small">跟随全局：${siteMinutes} 分钟</span>
+               <div class="small"><a href="#" data-go="settings">去设置改 ↗</a></div>`
+        }
       </td>
       <td>
-        <input data-field="quiet" value="${esc(item.quiet_hours || "")}"
-               placeholder="继承：${esc(defaults.quiet_hours || "不限制")}" style="width:110px" ${isWechat ? "" : "disabled"}>
-        <div class="small">${item.quiet_hours ? "自定义" : "继承全局"}</div>
+        ${
+          isWechat
+            ? `<input data-field="quiet" value="${esc(item.quiet_hours || "")}"
+                     placeholder="继承：${esc(defaults.quiet_hours || "不限制")}" style="width:110px">
+               <div class="small">${item.quiet_hours ? "自定义" : "继承全局"}</div>`
+            : `<span class="small">不适用</span>`
+        }
       </td>
       <td>
         ${
           isWechat
             ? `<input type="datetime-local" data-field="next" value="${esc(nextValue)}" style="width:170px">
-               <div class="small">留空 = 暂停</div>`
-            : `<span class="small">独立任务 · 固定周期</span>`
+               <label class="small checkbox"><input type="checkbox" data-field="pause"> 暂停</label>
+               <div class="small">留空 = 保持当前排期</div>`
+            : `<span class="small">跟随全局周期</span>`
         }
       </td>
       <td class="small">${esc(item.last_status || "—")}<div class="small">${fmtDate(item.last_synced_at)}</div></td>
@@ -209,14 +237,22 @@ async function loadAccounts() {
       default_interval_minutes: 360,
       quiet_hours: "",
     };
-    $("#accounts-defaults").textContent = `全局默认：每 ${defaults.default_interval_minutes} 分钟，禁止时段 ${
-      defaults.quiet_hours || "不限制"
-    }（账号留空即继承）。`;
+    const siteSeconds = data.site_interval_seconds || 1800;
+    $("#accounts-defaults").textContent =
+      `微信全局默认：每 ${defaults.default_interval_minutes} 分钟，禁止时段 ${
+        defaults.quiet_hours || "不限制"
+      }（账号留空即继承）；官网：每 ${Math.round(siteSeconds / 60)} 分钟一轮。`;
     rows.innerHTML = currentAccounts
-      .map((item) => accountRow(item, defaults))
+      .map((item) => accountRow(item, defaults, siteSeconds))
       .join("");
     $$("[data-save]", rows).forEach((btn) => {
       btn.addEventListener("click", () => saveAccount(btn));
+    });
+    $$("[data-go]", rows).forEach((link) => {
+      link.addEventListener("click", (event) => {
+        event.preventDefault();
+        showView(link.dataset.go);
+      });
     });
   } catch (err) {
     setMessage("#account-add-message", `错误：${err.message}`, true);
@@ -229,11 +265,21 @@ async function saveAccount(btn) {
   const interval = Number($("[data-field=interval]", tr).value) || 0;
   const quiet = $("[data-field=quiet]", tr).value.trim();
   const nextInput = $("[data-field=next]", tr);
+  const pauseBox = $("[data-field=pause]", tr);
+
+  // 关键：只有用户**明确勾了「暂停」**才发 clear_next。
+  // 以前 next 输入框为空就发 null，后端会把 null 当成"清空排期"，
+  // 于是"只想改周期"也会把这个号变成永不抓取。
   const payload = {
     interval_minutes: interval,
     quiet_hours: quiet,
-    next_sync_at: nextInput && nextInput.value ? nextInput.value : null,
   };
+  if (pauseBox && pauseBox.checked) {
+    payload.clear_next = true;
+  } else if (nextInput && nextInput.value.trim()) {
+    payload.next_sync_at = nextInput.value.trim();
+  }
+
   btn.disabled = true;
   btn.textContent = "保存中…";
   try {
@@ -555,9 +601,14 @@ async function loadSettings() {
     $("#settings-quiet").value = data.quiet_hours || "";
     $("#settings-unrestricted").checked = !data.quiet_hours;
     $("#settings-quiet").disabled = !data.quiet_hours;
-    $("#settings-defaults").textContent = `配置文件默认：每 ${data.config_defaults.default_interval_minutes} 分钟，禁止时段 ${
-      data.config_defaults.quiet_hours || "不限制"
-    }`;
+    $("#settings-site-interval").value = Math.round(
+      (data.hdusite_interval_seconds || 1800) / 60
+    );
+    $("#settings-defaults").textContent = `配置文件默认：微信每 ${
+      data.config_defaults.default_interval_minutes
+    } 分钟，禁止时段 ${data.config_defaults.quiet_hours || "不限制"}；官网每 ${Math.round(
+      (data.config_defaults.hdusite_interval_seconds || 1800) / 60
+    )} 分钟`;
     $("#settings-save").disabled = false;
     $("#settings-reset").disabled = false;
     const paused = data.paused_until && data.paused_until !== 0;
@@ -582,15 +633,25 @@ $("#settings-form")?.addEventListener("submit", async (event) => {
     ? ""
     : $("#settings-quiet").value.trim();
   const interval = Number($("#settings-interval").value);
+  const siteMinutes = Number($("#settings-site-interval").value);
+  if (!Number.isFinite(siteMinutes) || siteMinutes < 1 || siteMinutes > 1440) {
+    setMessage("#settings-message", "官网抓取周期要在 1~1440 分钟之间", true);
+    return;
+  }
   try {
     await api("/api/settings", {
       method: "PATCH",
       body: JSON.stringify({
         default_interval_minutes: interval,
         quiet_hours: quiet,
+        // 后端单位是秒；1 分钟下限由后端校验（INTERVAL_MIN=60）
+        hdusite_interval_seconds: Math.round(siteMinutes * 60),
       }),
     });
-    setMessage("#settings-message", "已保存");
+    setMessage(
+      "#settings-message",
+      "已保存。官网周期会在下一轮生效（最长约 1 分钟）。"
+    );
     loadSettings();
     refreshStatus();
   } catch (err) {

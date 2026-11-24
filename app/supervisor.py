@@ -336,11 +336,12 @@ class Supervisor:
             "-m",
             "app.hdusite.cli",
             "--loop",
-            "--interval",
-            str(interval),
             "--config",
             str(self.config_path),
         ]
+        # 不传 --interval：让它每轮重读控制台里的设置（app_meta），
+        # 否则控制台改了周期必须重启 worker 才生效。
+        # 控制台没设置时，它会回落到 [hdusite].interval_seconds。
         if self.config.hdusite.all_colleges:
             cmd.append("--all-colleges")
             # 从注册表读实际数量，不写死（学院会变，写死必然漂移）
@@ -358,7 +359,7 @@ class Supervisor:
             label = "、".join(colleges) or "(仅公共栏目)"
 
         logger.info(
-            "启动官网抓取 worker：%s（学院=%s，间隔=%ds）",
+            "启动官网抓取 worker：%s（学院=%s，间隔=%ds，可在控制台「设置」调整）",
             " ".join(cmd),
             label,
             interval,

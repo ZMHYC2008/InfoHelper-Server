@@ -1,4 +1,4 @@
-"""学校官网抓取的命令行入口。
+r"""学校官网抓取的命令行入口。
 
 ```powershell
 # 列出所有来源（不抓取）
@@ -64,7 +64,14 @@ def main() -> None:
         "--register", action="store_true", help="把所有来源注册成 account 后退出"
     )
     parser.add_argument(
-        "--interval", type=int, default=1800, help="轮询间隔秒数，默认 1800"
+        "--interval",
+        type=int,
+        default=None,
+        help=(
+            "固定轮询间隔秒数。不传则用控制台设置（app_meta）"
+            "，没有设置时用 [hdusite].interval_seconds。"
+            "传了就锁定成这个值，控制台改不动。"
+        ),
     )
     args = parser.parse_args()
 
@@ -112,6 +119,7 @@ def main() -> None:
             config.paths.db_file,
             interval_seconds=args.interval,
             colleges=colleges,
+            fallback_interval=config.hdusite.interval_seconds,
         )
         return
 

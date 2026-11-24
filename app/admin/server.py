@@ -43,6 +43,12 @@ from app.sync import (
     SYNC_INTERVAL_KEY, SYNC_QUIET_KEY, pause_until, read_sync_defaults, resume,
     shared_limiter,
 )
+from app.hdusite.ingest import (
+    INTERVAL_MAX,
+    INTERVAL_MIN,
+    INTERVAL_SETTING_KEY,
+    read_interval_override,
+)
 from app.wechat.auth import CredentialStore, LoginManager, WeReadAuthClient
 from app.wechat.client import WeReadMobileClient, article_url_from_mpinfo
 from app.wechat.errors import FetcherError
@@ -215,12 +221,28 @@ class EnrichBatchIn(BaseModel):
 class SettingsPatch(BaseModel):
     default_interval_minutes: int | None = Field(default=None, ge=60, le=10080, strict=True)
     quiet_hours: str | None = None
+    # 官网抓取周期（秒）。官网是整站一轮，只有一个全局周期，不按部门单独排期。
+    hdusite_interval_seconds: int | None = Field(
+        default=None,
+        ge=INTERVAL_MIN,
+        le=INTERVAL_MAX,
+        strict=True,
+    )
     reset: bool = False
 
 
 def _sync_defaults(config: AppConfig) -> dict[str, Any]:
     interval, quiet = read_sync_defaults(config)
     return {"default_interval_minutes": interval, "quiet_hours": quiet}
+
+
+def _site_interval(config: AppConfig) -> int:
+    """官网当前生效的抓取周期（秒）：控制台设置优先，其次配置文件。"""
+
+    return (
+        read_interval_override(config.paths.db_file)
+        or config.hdusite.interval_seconds
+    )
 
 
 def _validate_quiet(value: str | None) -> str | None:
@@ -424,9 +446,11 @@ def create_admin_app(config: AppConfig) -> FastAPI:
         return {
             "ok": True,
             **_sync_defaults(config),
+            "hdusite_interval_seconds": _site_interval(config),
             "config_defaults": {
                 "default_interval_minutes": config.sync.default_interval_minutes,
                 "quiet_hours": config.sync.quiet_hours,
+                "hdusite_interval_seconds": config.hdusite.interval_seconds,
             },
             "paused_until": pause_until(config),
         }
@@ -435,15 +459,20 @@ def create_admin_app(config: AppConfig) -> FastAPI:
     def patch_settings(body: SettingsPatch) -> dict[str, Any]:
         quiet = _validate_quiet(body.quiet_hours)
         interval = body.default_interval_minutes
-        if body.reset and (quiet is not None or interval is not None):
+        site_interval = body.hdusite_interval_seconds
+
+        if body.reset and (
+            quiet is not None or interval is not None or site_interval is not None
+        ):
             raise HTTPException(400, "恢复默认不能和保存设置同时提交")
+
         conn = connect(config.paths.db_file)
         try:
             with conn:
                 if body.reset:
                     conn.execute(
-                        "DELETE FROM app_meta WHERE key IN (?, ?)",
-                        (SYNC_INTERVAL_KEY, SYNC_QUIET_KEY),
+                        "DELETE FROM app_meta WHERE key IN (?, ?, ?)",
+                        (SYNC_INTERVAL_KEY, SYNC_QUIET_KEY, INTERVAL_SETTING_KEY),
                     )
                 else:
                     overrides = []
@@ -451,6 +480,10 @@ def create_admin_app(config: AppConfig) -> FastAPI:
                         overrides.append((SYNC_INTERVAL_KEY, str(interval)))
                     if quiet is not None:
                         overrides.append((SYNC_QUIET_KEY, quiet))
+                    if site_interval is not None:
+                        overrides.append(
+                            (INTERVAL_SETTING_KEY, str(site_interval))
+                        )
                     conn.executemany(
                         "INSERT INTO app_meta (key, value) VALUES (?, ?) "
                         "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -470,6 +503,8 @@ def create_admin_app(config: AppConfig) -> FastAPI:
             return {
                 "ok": True, "items": [dict(r) for r in rows],
                 "sync_defaults": _sync_defaults(config),
+                # 官网走全局周期，账号页要显示"跟随全局：N"
+                "site_interval_seconds": _site_interval(config),
             }
         finally:
             conn.close()
@@ -490,8 +525,27 @@ def create_admin_app(config: AppConfig) -> FastAPI:
             row = find_account(conn, account_key)
             if row is None:
                 raise HTTPException(404, "没有这个账号")
-            if next_at is not None and row["channel"] != "wechat":
-                raise HTTPException(400, "官网由独立 worker 固定周期抓取，不能指定下次抓取时间")
+
+            # 官网账号不走 next_sync_at 调度，只跟随全局周期。
+            # 以前这里静默接受 interval/quiet 并写进库，但 hdusite worker
+            # 根本不读 —— 用户改了看到"保存成功"，实际没有任何效果。
+            # 现在直接拒绝，并在错误信息里指明去哪里改。
+            if row["channel"] != "wechat":
+                if (
+                    body.interval_minutes is not None
+                    or quiet is not None
+                    or body.clear_next
+                    or (
+                        "next_sync_at" in body.model_fields_set
+                        and body.next_sync_at is not None
+                    )
+                ):
+                    raise HTTPException(
+                        400,
+                        "官网账号跟随全局周期，不能单独设置周期/时段/下次抓取；"
+                        "请到「设置」页调整「官网抓取周期」",
+                    )
+
             updated = set_account_meta(
                 conn,
                 account_key,
