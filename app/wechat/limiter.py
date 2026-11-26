@@ -1,5 +1,9 @@
 """可调控速器。
 
+内化自 wechrss 4.2.0（https://github.com/johamwon/wechrss），
+Copyright (c) 2026 WeRSS contributors，MIT License。
+修改说明与许可全文见项目根 THIRD-PARTY-NOTICES.md。
+
 `RateLimiter.wait()` 的语义是「阻塞到允许发下一个请求」。这里保持一致，
 但把 `min_interval` 的控制权收到 InfoHelper 手里。
 

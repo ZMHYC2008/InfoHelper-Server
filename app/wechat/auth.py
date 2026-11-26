@@ -1,5 +1,10 @@
 """微信读书登录：二维码、续期、凭证存储、登录状态机。
 
+内化自 wechrss 4.2.0（https://github.com/johamwon/wechrss），
+Copyright (c) 2026 WeRSS contributors，MIT License。
+修改说明与许可全文见项目根 THIRD-PARTY-NOTICES.md。
+
+
 从 wechrss `weread_auth.py` + `service.CredentialStore` 提炼：
 
 - `WeReadAuthClient`：二维码登录、轮询、续期，纯 HTTP；

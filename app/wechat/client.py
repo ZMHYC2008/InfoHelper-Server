@@ -1,5 +1,9 @@
 """微信读书移动端协议：抓文章列表、补单篇元信息。
 
+内化自 wechrss 4.2.0（https://github.com/johamwon/wechrss），
+Copyright (c) 2026 WeRSS contributors，MIT License。
+修改说明与许可全文见项目根 THIRD-PARTY-NOTICES.md。
+
 从 wechrss `wechat_mp_fetcher.py` 提炼，去掉 DB/RSS/CLI，只留协议。
 
 ## 接口语义（实测）

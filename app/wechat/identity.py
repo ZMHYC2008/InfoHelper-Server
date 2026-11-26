@@ -1,5 +1,9 @@
 """链接 → 公众号 ID。
 
+内化自 wechrss 4.2.0（https://github.com/johamwon/wechrss），
+Copyright (c) 2026 WeRSS contributors，MIT License。
+修改说明与许可全文见项目根 THIRD-PARTY-NOTICES.md。
+
 从 wechrss `article_identity.py` 提炼，**去掉 Playwright 兜底**：
 
 - 长链带 `__biz`：零网络，直接 Base64 解码；

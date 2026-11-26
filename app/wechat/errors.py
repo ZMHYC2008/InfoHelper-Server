@@ -1,5 +1,9 @@
 """微信读书/微信抓取的异常。
 
+内化自 wechrss 4.2.0（https://github.com/johamwon/wechrss），
+Copyright (c) 2026 WeRSS contributors，MIT License。
+修改说明与许可全文见项目根 THIRD-PARTY-NOTICES.md。
+
 从 wechrss `wechat_mp_fetcher.py` 和 `weread_auth.py` 提炼，保持三类语义：
 
 - `FetcherError`：抓取失败（网络、解析、接口错误）

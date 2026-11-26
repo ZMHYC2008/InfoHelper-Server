@@ -1,4 +1,9 @@
-"""微信读书协议层的数据模型。"""
+"""微信读书协议层的数据模型。
+
+内化自 wechrss 4.2.0（https://github.com/johamwon/wechrss），
+Copyright (c) 2026 WeRSS contributors，MIT License。
+修改说明与许可全文见项目根 THIRD-PARTY-NOTICES.md。
+"""
 
 from __future__ import annotations
 

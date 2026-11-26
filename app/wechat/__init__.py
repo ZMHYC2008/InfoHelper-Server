@@ -1,5 +1,10 @@
 """微信读书协议层：抓取、登录、链接识别。
 
+本包内化自 wechrss 4.2.0（https://github.com/johamwon/wechrss），
+Copyright (c) 2026 WeRSS contributors，MIT License。
+修改说明与许可全文见项目根 THIRD-PARTY-NOTICES.md。
+
+
 这个包是从 wechrss 4.2.0 的四个能力提炼出来的（2026-11-23）：
 
 1. 链接 → 公众号 ID（`identity.py`）
