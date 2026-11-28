@@ -96,6 +96,31 @@ $$("[data-go]").forEach((btn) => {
   btn.addEventListener("click", () => showView(btn.dataset.go));
 });
 
+/* ---------------------------------------------------------------- 自检红条 */
+
+/* supervisor 每 5 分钟跑一次同样的检查；这里打开/刷新页面时现算。
+ * 目的是让「渠道静默停摆」不用翻日志就能看见：
+ * 2026-11-24 的微信风控门闩就是这样悄悄停了 5 天。 */
+async function refreshHealth() {
+  const bar = $("#health-banner");
+  if (!bar) return;
+  try {
+    const data = await api("/api/health");
+    const issues = data.issues || [];
+    if (!issues.length) {
+      bar.hidden = true;
+      bar.innerHTML = "";
+      return;
+    }
+    bar.hidden = false;
+    bar.innerHTML = `<strong>运行自检发现 ${issues.length} 个问题</strong><ul>${issues
+      .map((item) => `<li class="${esc(item.severity)}">${esc(item.message)}</li>`)
+      .join("")}</ul>`;
+  } catch (err) {
+    /* 控制台自己都连不上时没必要再喊；页面别处会报错 */
+  }
+}
+
 /* ---------------------------------------------------------------- 风控暂停 */
 
 async function resumePause(button) {
@@ -867,3 +892,5 @@ $("#status-refresh")?.addEventListener("click", refreshStatus);
 
 bindResumeButtons();
 refreshStatus();
+refreshHealth();
+setInterval(refreshHealth, 60000);

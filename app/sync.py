@@ -48,6 +48,7 @@ from app.db import (
     upsert_account,
     upsert_article,
 )
+from app.watchdog import WECHAT_SUCCESS_KEY
 from app.wechat.auth import CredentialStore, LoginManager, WeReadAuthClient
 from app.wechat.client import WeReadMobileClient
 from app.wechat.errors import (
@@ -497,6 +498,11 @@ def _mark_result(config: AppConfig, account_key: str, status: str) -> None:
             status=status,
             next_sync_at=compute_next_at(config, row, status=status),
         )
+        # 心跳：只要这一轮真抓成功了就记一笔，给 /api/health 和 supervisor 自检用。
+        # 风控门闩期间走不到这里（run_forever 在门闩处就 continue 了），
+        # 所以「太久没有成功记录」能反过来暴露停摆。
+        if status == "ok":
+            set_setting(conn, WECHAT_SUCCESS_KEY, now_iso())
         conn.commit()
     finally:
         conn.close()

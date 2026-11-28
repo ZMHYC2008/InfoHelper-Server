@@ -1,6 +1,6 @@
 # InfoHelper 项目状态（压缩版）
 
-> 更新：2026-11-23（微信抓取内化 + 文档全面校对）
+> 更新：2026-11-28（新增二课渠道说明 + 运行自检 + 数据/测试数校正）
 > 用途：上下文压缩后的交接文档。新会话**先读这份**，再按需读
 > [`known-issues.md`](known-issues.md) → [`responsibilities.md`](responsibilities.md)
 > → [`hdusite.md`](hdusite.md)。
@@ -157,6 +157,8 @@ request_log(...) / ip_ban(...)               -- 阶段 4，不变
 | GET | `/v1/posts/{article_key}` | 单条动态（不含正文） |
 | GET | `/v1/accounts` | **账号清单**：key/kind/name/avatar_url/articles/周期/最近与下次同步 |
 | GET | `/v1/sources` | 官网 19 个部门（3 校级 + 16 学院）清单 |
+| GET | `/v1/activities` | 二课活动**全集**（`stale` 表示上一轮没抓成功），结束即删 |
+| GET | `/v1/activities/{activity_key}` | 单条二课活动（含活动介绍全文） |
 
 item 结构（`/v1/posts`）：
 
@@ -178,24 +180,31 @@ item 结构（`/v1/posts`）：
 - `/v1/articles` 的 item 仍带 `seq`，外层只给 `account_key`。
 - `/v1/posts` 列表和详情都不返回正文；正文由客户端抓。
 - `/v1/posts` 的 `stats` 是**全库**按渠道计数，不随 `channel`/`account` 参数变化。
-- `/v1/feed` 的 `total` 是**未去重**条数，且只在「不传 account」或「传多个」
-  时才做跨来源去重。
+- `/v1/feed` 的 `total` 与 `items` **同口径**（都按去重后的行数，2026-11-24 修正，
+  此前 `total` 是未去重的原始条数）；去重只在「不传 account」或「传多个」时开启。
+- `/v1/activities` 返回全集、不分页、没有游标；`stale=true` 时客户端**不能删**本地数据。
 
-## 6. 当前状态（2026-11-24）
+## 6. 当前状态（2026-11-28）
 
-- 数据库（v3）：**27 account / 877 article / 1128 feed**；
-  官网 19 个部门（3 校级 + 16 学院）/ 648 篇，微信 8 个号 / 229 篇。
+- 数据库（v3，2026-11-28 实测）：**27 account / 886 article / 1137 feed / 45 activity**；
+  官网 19 个部门 / 657 篇，微信 8 个号 / 229 篇，二课 45 个未结束活动（31 报名中 + 14 即将开始）。
   `feed.seq` 原值保留。
 - 2026-11-24 清理：删掉 `math`/`phy`/`ice` 三个空 account（0 篇）
   和 `hdu-news` 的 3 条页脚导航（领导信箱/微信公众号/省国防科工办）。
   现在**代码注册表与数据库完全一致**，没有 0 篇文章的 site account。
 - 微信内化完成：`app/wechat/` + `app/sync.py`，wechrss 进程/DB/ingest/enrich 全部移除。
-- 测试：**327 passed**（2026-11-24）。
-- **服务在跑**：supervisor 于 22:22:29 重启（最新代码），
-  `http://127.0.0.1/healthz` 与 `http://127.0.0.1:8001/` 均 200，
-  natapp `http://j33634bb.natappfree.cc` 在线。
-- **微信登录态已恢复**（用户扫码）；风控门闩仍暂停到 2026-11-24 03:11，
-  期间同步/补全都 409，确认恢复后 `--resume` 或控制台解除。
+- 测试：**380 passed**（2026-11-28）。
+- **服务状态（2026-11-28 22:17）**：已手动停止（控制台窗口关闭，
+  `code=3221225786` 即 `0xC000013A`），`healthz` 与 `8001` 均不可达。
+  停之前 natapp 连续 `reconnecting`（免费隧道掉线）；最后一次在线是
+  11-27 15:18，地址 `http://d8be88b8.natappfree.cc`，已发布到 Gitee。
+- **三个渠道的当时状态**：
+  - 官网 ✅ 正常，最后一轮 22:00 `seen=110 new=0`；
+  - 微信 ❌ 最后一篇 11-23 19:00 入库，之后停摆；
+  - 二课 ⚠️ 45 条是 11-24T20:16 的快照，token 自那之后一直是 `auth`。
+- **微信登录态**：`account_issue=risk_control`；风控门闩 `risk_pause_until`
+  停在 **2026-11-24 19:12**（早已过期，但值非 0），**至今未解除** ——
+  门闩的语义就是「到期也不自动探测」，这正是本轮加自检要暴露的那类问题。
 - **URL 修复**：`normalize_wechat_url` 只去 fragment；长链缺 `chksm` 时补 `chksm=0`
   （实测值不校验：`0`/`deadbeef` 都能打开 3.8 MB 正文；缺失会被 302 到验证页）。
   `tools/repair_urls.py` 回填旧库 23 条 + 补齐 169 条，微信 229 篇现在全部带
@@ -269,6 +278,12 @@ wechrss 4.2.0 是完整 Flask 应用（Web UI + Scheduler + RSS/webhook/OPML/过
 > **完整清单（含原因、证据、修法方向）见 [`known-issues.md`](known-issues.md)。**
 > 这里只列摘要。
 
+**2026-11-28 新增（1 项）**：
+
+0. **静默停摆没有出口**：风控门闩 / 二课 token 失效 / worker 卡死都不会主动
+   告诉任何人，导致微信停 5 天、二课停 4 天无人知晓。已加 `app/watchdog.py`
+   + supervisor 每 5 分钟自检 + 控制台顶部红条，详见 §8.6。
+
 **2026-11-24 已修（7 项）**：
 
 1. `boda.parse_list` 去重时序 bug → `hdu-news` 从 3 条导航垃圾变 19 篇真实通知。
@@ -317,6 +332,27 @@ wechrss 4.2.0 是完整 Flask 应用（Web UI + Scheduler + RSS/webhook/OPML/过
 - `/docs/{文件名}` 只能读 `docs/` 下**单层**的 `.md` 文件
   （`docs/archive/` 里读不到）。
 
+## 8.6 运行自检（2026-11-28）
+
+**要解决的现实问题**：11-24 微信触发风控后写了门闩，门闩语义是「到期也不自动
+探测，等人工 `--resume`」。这是对的，但**没有任何提醒** —— worker 每小时醒一次、
+看一眼门闩、接着睡，日志里只有安静的心跳。结果是微信静默停了 **5 天**，
+直到有人翻日志才发现；同一时期二课 token 也过期了 4 天没人知道。
+
+- 模块：`app/watchdog.py`，只读库、不发请求；
+- supervisor：`_watchdog_loop` 每 **5 分钟**跑一次，新问题写 `ERROR`、
+  恢复写 `INFO`、同一问题每 6 小时提醒一次；
+- 控制台：`GET /api/health` 返回同一个 `issues` 数组，页面顶部显示红条；
+- 判断依据（全部来自 `app_meta` + 进程状态）：
+  - `risk_pause_until` 非 0 → error（门闩未解除）；
+  - `account_issue` 非空 → error；
+  - 二课 `erke_last_status` ∈ auth / no_token / error → error，empty → warning；
+  - 三渠道的 `*_last_success_at` 超过约 3 个周期 → warning。
+- 心跳由 worker 自己写：`wechat_last_success_at`（`sync._mark_result`）、
+  `hdusite_last_success_at`（`run_once` 且 `errors==0` 才写）、
+  `erke_last_success_at`（`_record` 且 `status=="ok"` 才写）。
+  **没有心跳键 = 还没跑过 = 不报警**，避免刚部署就刷红。
+
 ## 9. 常用命令
 
 ```powershell
@@ -346,7 +382,7 @@ wechrss 4.2.0 是完整 Flask 应用（Web UI + Scheduler + RSS/webhook/OPML/过
 2. 验证通过后删除 `external/wechrss`（约 153 MB）。
 3. 剩余低风险项见 [`known-issues.md`](known-issues.md) 第 8 项之后。
 
-## 11. 会话交接（2026-11-24）
+## 11. 会话交接（2026-11-24 起，含 11-28）
 
 > 这一节是给"上下文丢了的下一轮"看的。前面各节是常驻事实，这节只记**本轮做了什么、
 > 当前停在哪、下一步该干什么**。
@@ -424,7 +460,28 @@ supervisor 第 7 个子进程（`logs/erke.log`）、`[erke]` 配置段。
 
 **未做**：客户端（Android）尚未接这个接口；海报只下发 URL，没有转存本地。
 
-### 12.4 协作方式（子 agent）
+### 12.4 本轮（2026-11-28）
+
+**做了什么**：只有一件事 —— 加运行自检，让「渠道静默停摆」自己冒出来。
+
+| 改动 | 文件 |
+|---|---|
+| 新模块：问题判定 + 去重追踪 | `app/watchdog.py` |
+| supervisor 每 5 分钟检查、分级写日志 | `app/supervisor.py` |
+| 三个 worker 写「最近成功时间」心跳 | `app/sync.py` / `app/hdusite/ingest.py` / `app/erke/ingest.py` |
+| `/api/health` 带 `issues`；页面顶部红条 | `app/admin/server.py` / `web/*` |
+| 26 个用例（判定 / 去重 / 心跳 / 接口 / 循环） | `tests/test_watchdog.py` |
+| 文档：README 补二课与自检、修数字；本节 | `README.md` / 本文件 |
+
+**为什么先做这个**：观察到的三个渠道状态是「官网正常、微信停 5 天、
+二课停 4 天」——都不是代码 bug，而是**没有出口告诉人**。补自检比修任何
+单点更划算。
+
+**当时没做、留给人决定的**：是否重启服务、是否解除风控门闩（会真的打微信
+上游，可能还要重新扫码）、是否更新二课 token。这三件都涉及外部状态，
+不适合由 agent 自行触发。
+
+### 12.5 协作方式（子 agent）
 
 用户会派子 agent（如 `api-dev`）干活，完成后由 `lead` review 再合并：
 

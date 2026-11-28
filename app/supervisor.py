@@ -36,6 +36,7 @@ from typing import BinaryIO
 
 import httpx
 
+from app import watchdog
 from app.config import PROJECT_ROOT, AppConfig
 from app.crypto import seal
 from app.natapp_parser import (
@@ -211,6 +212,9 @@ class Supervisor:
         self.admin_log: BinaryIO | None = None
         self.admin_monitor: asyncio.Task | None = None
 
+        # 运行自检：发现「渠道静默停摆」并写日志（控制台另有一条红条）
+        self.watchdog_task: asyncio.Task | None = None
+
         # AI 标注**不在服务端做** —— 用用户自己的 DeepSeek key 在客户端跑。
         # 服务端只提供文章来源与告知。见 docs/architecture-correction.md。
 
@@ -256,6 +260,10 @@ class Supervisor:
             await self._start_admin()
             self.admin_monitor = asyncio.create_task(
                 self._monitor_admin(), name="admin-monitor"
+            )
+
+            self.watchdog_task = asyncio.create_task(
+                self._watchdog_loop(), name="watchdog"
             )
 
             await self._run_natapp_forever()
@@ -550,6 +558,53 @@ class Supervisor:
 
             await self._start_admin()
 
+    # ---------- 运行自检 ----------
+
+    def _log_issue(self, issue: watchdog.Issue, prefix: str = "发现") -> None:
+        text = f"[自检] {prefix}（{issue.channel}）：{issue.message}"
+        if issue.severity == watchdog.ERROR:
+            logger.error(text)
+        else:
+            logger.warning(text)
+
+    async def _watchdog_loop(self) -> None:
+        """每 5 分钟检查一次各渠道是否静默停摆。
+
+        只做「读库 + 写日志」，不碰数据、不发请求；新问题写 ERROR，
+        恢复写 INFO，同一个问题最多每 6 小时再提醒一次。
+        自检自身出异常绝不能拖垮 supervisor，所以整段都兜住。
+        """
+
+        tracker = watchdog.IssueTracker()
+        logger.info("运行自检已启动（每 %d 秒一次）", watchdog.CHECK_INTERVAL_SECONDS)
+
+        while not self.shutdown_event.is_set():
+            try:
+                issues = await asyncio.to_thread(
+                    watchdog.collect_issues, self.config
+                )
+            except Exception as exc:  # noqa: BLE001 - 自检不能反过来弄停服务
+                logger.error("运行自检失败：%s", exc)
+            else:
+                new, resolved, reminders = tracker.update(issues)
+                for issue in new:
+                    self._log_issue(issue)
+                for issue in resolved:
+                    logger.info(
+                        "[自检] 已恢复（%s）：%s", issue.channel, issue.message
+                    )
+                for issue in reminders:
+                    self._log_issue(issue, prefix="仍未恢复")
+
+            try:
+                await asyncio.wait_for(
+                    self.shutdown_event.wait(),
+                    timeout=watchdog.CHECK_INTERVAL_SECONDS,
+                )
+                return
+            except asyncio.TimeoutError:
+                pass
+
     async def _start_server(self) -> None:
         cmd = [
             sys.executable,
@@ -802,6 +857,7 @@ class Supervisor:
             self.site_monitor,
             self.erke_monitor,
             self.admin_monitor,
+            self.watchdog_task,
         ):
             if task is not None and not task.done():
                 task.cancel()

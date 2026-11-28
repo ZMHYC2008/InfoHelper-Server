@@ -33,6 +33,7 @@ from dataclasses import dataclass
 from app.db import connect, get_setting, init_db, now_iso, set_setting
 from app.erke import client
 from app.erke.store import count_activities, upsert_snapshot
+from app.watchdog import ERKE_SUCCESS_KEY
 
 logger = logging.getLogger("infohelper.erke")
 
@@ -112,6 +113,9 @@ def _record(db_file, result: RunResult) -> None:
         set_setting(conn, LAST_STATUS_KEY, result.status)
         set_setting(conn, LAST_MESSAGE_KEY, result.message[:500])
         set_setting(conn, LAST_COUNT_KEY, str(result.total))
+        # 心跳：只有真抓成功才更新，给自检区分「worker 还在跑」和「数据还新鲜」。
+        if result.status == "ok":
+            set_setting(conn, ERKE_SUCCESS_KEY, now_iso())
     finally:
         conn.close()
 

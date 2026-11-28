@@ -41,6 +41,7 @@ from app.db import (
     get_setting,
     init_db,
     now_iso,
+    set_setting,
     upsert_account,
     upsert_article,
 )
@@ -50,6 +51,7 @@ from app.hdusite.sources import (
     ALL_SOURCES,
     departments_for_colleges,
 )
+from app.watchdog import SITE_SUCCESS_KEY
 
 logger = logging.getLogger("infohelper.site")
 
@@ -386,6 +388,15 @@ def run_once(
                 stats.errors += 1
     finally:
         conn.close()
+
+    # 心跳：一轮跑完且没有来源出错，才记「最近成功」。全错时故意不记，
+    # 这样上游挂掉会由 /api/health 的 staleness 检查暴露出来。
+    if stats.errors == 0:
+        conn = connect(db_file)
+        try:
+            set_setting(conn, SITE_SUCCESS_KEY, now_iso())
+        finally:
+            conn.close()
 
     return stats
 

@@ -43,6 +43,17 @@
   - `app/admin/` + `web/`：本机控制台（8001，只绑回环）
   - 每号 `next_sync_at` / `sync_interval_minutes` / `quiet_hours` 调度
   - 风控持久停机门闩 `app_meta.risk_pause_until`
+- 阶段 8（2026-11-24）：二课活动渠道（`channel=erke`）
+  - `app/erke/`：抓 `erke.hdu.edu.cn` 的「未结束」活动（状态 8/9/10/11/12）
+  - 新表 `activity`、`GET /v1/activities`（**返回全集**，结束即删）
+  - token 存 `app_meta.erke_token`，控制台「设置 → 二课活动」粘贴，不回显
+  - supervisor 第 7 个子进程（`logs/erke.log`，默认 20 分钟一轮）
+  - 详见 [`docs/erke.md`](docs/erke.md)
+- 阶段 9（2026-11-28）：运行自检
+  - `app/watchdog.py`：从库里已有状态算出「哪个渠道悄无声息地停了」
+  - supervisor **每 5 分钟**检查一次，新问题 `ERROR`、恢复 `INFO`、6 小时提醒一次
+  - 控制台顶部红条（`/api/health`），不用再翻日志才发现停摆
+  - 起因：11-24 的风控门闩让微信静默停了 5 天，全程没有任何提示
 - 收尾状态
   - 核心功能完成；Windows 自启、自动备份按你的要求不做
   - 安卓 KMP 见 `E:\my_project\InfoHelper\AndroidAPP`
@@ -167,6 +178,22 @@ curl "http://127.0.0.1/v1/sources?channel=site" -H "X-API-Key: <key>"
 该接口**没有** `college` 参数；学院名合法性只在配置文件加载阶段校验，
 写错会在启动时报 `ConfigError`，不会走 API 的 `unknown_college`。
 
+### 二课活动：`/v1/activities`
+
+```powershell
+curl "http://127.0.0.1/v1/activities" -H "X-API-Key: <key>"
+curl "http://127.0.0.1/v1/activities/erke:<activityId>" -H "X-API-Key: <key>"
+```
+
+- **返回全集**，不分页、没有游标：客户端拿 `activity_key` 跟本地比对，
+  响应里没有的就删；
+- `stale: true` 表示服务端上一轮没抓成功，返回的是上一份快照 ——
+  **此时客户端不能删本地数据**；
+- 列表项不含个人数据（上游的 `adminPhone` / `person` 只进 `raw_json` 留档）；
+- 活动结束（状态 3/4/5 等）就从库里删掉，不保留历史。
+
+字段与状态码见 [`docs/erke.md`](docs/erke.md)。
+
 ## 微信登录与同步（仅本机）
 
 扫码登录和手动同步**不通过 `/v1` 暴露**，在本机 CLI 或浏览器控制台执行。
@@ -268,6 +295,35 @@ worker 每 30 秒重读一次设置，改短了会提前醒来。取值优先级
 周期/时段/下次抓取是只读的，会显示「跟随全局：N 分钟」。
 给官网账号 PATCH 这些字段会返回 400 并指路「设置」页。
 
+## 二课活动渠道（channel=erke）
+
+杭电二课平台 `erke.hdu.edu.cn`（RuoYi 后端）。和前两个渠道不同，它是**状态型**的：
+活动有生命周期（报名 → 开始 → 签到 → 签退 → 结束），用户只关心「现在还能报什么」，
+所以库里**只存当前有效的那一批**，结束了就删。完整说明见 [`docs/erke.md`](docs/erke.md)。
+
+```toml
+[erke]
+enabled = true
+interval_seconds = 1200   # 20 分钟；控制台可改，下限 300
+```
+
+> `[erke]` 是**可选段**：老配置没有它也能启动（默认开启；没 token 就空转）。
+> **token 不在配置文件里**，只存 `app_meta.erke_token`，控制台也不回显。
+
+**token 是唯一需要人维护的东西**：平台用 CAS 登录，接口要
+`Authorization: Bearer <token>`，有效期约 44 分钟起，payload 里没有 `exp`。
+换法：浏览器登录 `https://erke.hdu.edu.cn/` → F12 Console → `localStorage.token`
+→ 控制台「设置 → 二课活动」粘贴 → 点「立即同步一次」。
+
+```powershell
+.\.venv\Scripts\python -m app.erke.cli --status   # 看上一轮状态
+.\.venv\Scripts\python -m app.erke.cli --once     # 立即跑一轮
+.\.venv\Scripts\python -m app.erke.cli --dump     # 看库里现在有什么
+```
+
+token 失效时状态是 `auth`，worker **不删数据**、也不会刷屏；换完 token 下一轮自动恢复。
+安全阀：上游返回 0 条、或条数骤降过半，只增改不删（「抓不到」≠「都没有」）。
+
 ## 请求治理（阶段 4）
 
 `config.toml [security]` 控制：
@@ -327,12 +383,29 @@ log_retention_days = 30
 页面（前端 `web/`，原生 JS，无构建、无 CDN）：
 **总览 / 账号 / 文章 / 抓取与登录 / 设置 / 请求治理 / 日志 / 配置**。
 
-- 「设置」放**微信**全局周期、微信禁止时段、**官网抓取周期**、恢复默认、解除风控暂停；
+- 「设置」放**微信**全局周期、微信禁止时段、**官网抓取周期**、**二课抓取周期与 token**、
+  恢复默认、解除风控暂停；
 - 「账号」可改**微信**单号的周期/时段/下次抓取；官网行只读（跟随全局）；
 - 微信账号的「下次抓取」**留空 = 保持当前排期**，要停就勾该行的「暂停」；
 - 「文章」支持单条和批量补全摘要/URL/封面；
 - 时间统一显示成 `YYYY-MM-DD HH:MM`（只有日期时不显示 `00:00`）；
 - 控制台**绝不经过 natapp**，只绑回环。
+
+### 运行自检（顶部红条）
+
+页面顶部可能出现一条红条，那是 `app/watchdog.py` 算出来的「有渠道静默停摆」。
+它和 supervisor 里的自检**共用同一套判断**，只是控制台每次请求现算：
+
+| 情况 | 级别 |
+|---|---|
+| 风控门闩非 0（到期也不会自动恢复） | error |
+| `account_issue` 非空（登录失效 / 风控 / 抓取出错） | error |
+| 二课 token 失效 / 未配置 / 抓取失败 | error |
+| 二课上游返回 0 条 | warning |
+| 微信 / 官网 / 二课 超过约 3 个周期没有成功记录 | warning |
+
+`/api/health` 返回同样的 `issues` 数组，方便以后接告警。**刚部署时没有任何心跳键，
+不会误报**——只有跑过一轮成功抓取之后才开始判断「是不是太久没动静」。
 
 ## 个人网站
 
@@ -390,7 +463,7 @@ local-server/
 │   ├── crypto.py         # AES-256-GCM 加密信封
 │   ├── natapp_parser.py  # natapp 状态行解析（GBK、引号、URL 规范化）
 │   ├── publisher.py      # 本地文件 / Gitee 发布
-│   ├── db.py             # SQLite schema（account_key / article_key 业务键）
+│   ├── db.py             # SQLite schema（account_key / article_key 业务键 + activity）
 │   ├── wechat/           # 微信读书协议层（从 wechrss 内化）
 │   │   ├── client.py     # /mp/chapters、/review/single、URL 归一化
 │   │   ├── auth.py       # 扫码登录、续期、credentials.json
@@ -406,6 +479,12 @@ local-server/
 │   │   └── cli.py        # --once / --loop / --list-sources / --register / --all-colleges
 │   ├── feed.py           # 跨来源聚合查询（/v1/feed）
 │   ├── posts.py          # 动态流（/v1/posts），id + source_key
+│   ├── erke/             # 二课活动渠道
+│   │   ├── client.py     # activityList 请求、token、浏览器头
+│   │   ├── store.py      # activity 表读写、状态/类型标签
+│   │   ├── ingest.py     # 安全阀、全量快照、状态记录
+│   │   └── cli.py        # --once / --loop / --status / --dump
+│   ├── watchdog.py       # 运行自检（静默停摆检测 + 告警去重）
 │   ├── api.py            # /v1 接口与错误处理
 │   ├── security.py       # 请求日志、限流、封禁
 │   ├── health.py         # FastAPI 应用、/healthz、/avatars
@@ -429,7 +508,7 @@ local-server/
 │   ├── fetch_avatars.py  # 一次性抓账号头像（官网 favicon / 微信头像）
 │   ├── repair_urls.py    # 回填微信长链的 chksm
 │   └── check_*/e2e_*     # 过程脚本（多数已过期，见下）
-├── tests/                # pytest（285 个）
+├── tests/                # pytest（380 个）
 ├── docs/
 ├── data/                 # 运行时（info.db / credentials.json / login-qr.png / avatars）
 ├── logs/                 # supervisor.log(UTF-8) / sync.log、hdusite.log(GBK)
@@ -563,16 +642,17 @@ access_token = "你的 Gitee token"
 .\.venv\Scripts\python -m pytest
 ```
 
-当前 **318 个测试全部通过**（2026-11-24，v3 数据模型 + 控制台 + 本轮修复）。
+当前 **380 个测试全部通过**（2026-11-28，二课渠道 + 运行自检）。
 `pytest.ini` 里限定了 `testpaths = tests`，`external/wechrss` 的自带测试不会混进来。
 
 ## 日志
 
 | 文件 | 编码 | 内容 |
 |---|---|---|
-| `logs/supervisor.log` | UTF-8 | supervisor 自己的编排日志（轮转，1 MB × 5） |
+| `logs/supervisor.log` | UTF-8 | supervisor 自己的编排日志（轮转，1 MB × 5），**自检告警也在这里** |
 | `logs/sync.log` | **GBK** | 微信同步 worker（在 `run.py` 里不经过 logging 配置，直接继承控制台编码） |
 | `logs/hdusite.log` | **GBK** | 官网抓取 worker |
+| `logs/erke.log` | **GBK** | 二课活动 worker |
 | `logs/admin.log` | GBK | 控制台 |
 
 子进程日志是 GBK，直接按 UTF-8 打开会乱码；`supervisor.log` 才是 UTF-8。

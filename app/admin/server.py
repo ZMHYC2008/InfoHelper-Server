@@ -26,6 +26,7 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
+from app import watchdog
 from app.config import PROJECT_ROOT, AppConfig, load_config
 from app.db import (
     apply_enrichment,
@@ -1078,7 +1079,21 @@ def create_admin_app(config: AppConfig) -> FastAPI:
 
     @app.get("/api/health")
     def health() -> dict[str, Any]:
-        return {"ok": True, "time": _now()}
+        """顶部红条用：各渠道有没有静默停摆。
+
+        和 supervisor 里那套自检共用 `app.watchdog`，区别只是这里每次请求现算，
+        不需要去重（页面自己会覆盖）。
+        """
+
+        try:
+            issues = watchdog.collect_issues(config)
+        except Exception:  # noqa: BLE001 - 自检失败不能把控制台带崩
+            issues = []
+        return {
+            "ok": True,
+            "time": _now(),
+            "issues": [issue.to_dict() for issue in issues],
+        }
 
     return app
 
