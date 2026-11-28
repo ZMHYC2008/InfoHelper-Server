@@ -317,10 +317,13 @@ interval_seconds = 1200   # 20 分钟；控制台可改，下限 300
 > `[erke]` 是**可选段**：老配置没有它也能启动（默认开启；没 token 就空转）。
 > **token 不在配置文件里**，只存 `app_meta.erke_token`，控制台也不回显。
 
-**token 是唯一需要人维护的东西**：平台用 CAS 登录，接口要
-`Authorization: Bearer <token>`，有效期约 44 分钟起，payload 里没有 `exp`。
+**token 不是「44 分钟一换」**（2026-11-29 复核纠正）：二课是 RuoYi 后端，
+会话**30 分钟不活动**才过期，而每次请求都会把它滑动续到 30 分钟。
+worker 默认 20 分钟一轮，天然在窗口内 —— 只要服务和电脑一直开着，**它会自己续**。
+反过来，机器睡眠或停机超过 30 分钟，token 就真的死了（重试救不回来），需要重贴。
+
 换法：浏览器登录 `https://erke.hdu.edu.cn/` → F12 Console → `localStorage.token`
-→ 控制台「设置 → 二课活动」粘贴 → 点「立即同步一次」。
+（或 `Admin-Token`，同一条）→ 控制台「设置 → 二课活动」粘贴 → 点「立即同步一次」。
 
 ```powershell
 .\.venv\Scripts\python -m app.erke.cli --status   # 看上一轮状态
@@ -516,7 +519,7 @@ local-server/
 │   ├── fetch_avatars.py  # 一次性抓账号头像（官网 favicon / 微信头像）
 │   ├── repair_urls.py    # 回填微信长链的 chksm
 │   └── check_*/e2e_*     # 过程脚本（多数已过期，见下）
-├── tests/                # pytest（386 个）
+├── tests/                # pytest（388 个）
 ├── docs/
 ├── data/                 # 运行时（info.db / credentials.json / login-qr.png / avatars）
 ├── logs/                 # supervisor.log(UTF-8) / sync.log、hdusite.log(GBK)
@@ -650,7 +653,7 @@ access_token = "你的 Gitee token"
 .\.venv\Scripts\python -m pytest
 ```
 
-当前 **386 个测试全部通过**（2026-11-28，二课渠道 + 运行自检）。
+当前 **388 个测试全部通过**（2026-11-28，二课渠道 + 运行自检）。
 `pytest.ini` 里限定了 `testpaths = tests`，`external/wechrss` 的自带测试不会混进来。
 
 ## 日志

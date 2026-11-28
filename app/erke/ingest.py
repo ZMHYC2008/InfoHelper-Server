@@ -29,8 +29,9 @@ from __future__ import annotations
 import logging
 import time
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 
-from app.db import connect, get_setting, init_db, now_iso, set_setting
+from app.db import CHINA_TZ, connect, get_setting, init_db, now_iso, set_setting
 from app.erke import client
 from app.erke.store import count_activities, upsert_snapshot
 from app.watchdog import ERKE_SUCCESS_KEY
@@ -50,6 +51,11 @@ LAST_COUNT_KEY = "erke_last_count"
 
 # 低于这个数量就不做「骤降」判断（本来就没几条时，跌一半很正常）
 SHOCK_MIN = 6
+
+# 骤降确认：第一次记条数，下一轮仍在 ±20% 以内就认定是真的；超过这个时间就作废
+SHRINK_PENDING_COUNT_KEY = "erke_pending_shrink_count"
+SHRINK_PENDING_AT_KEY = "erke_pending_shrink_at"
+SHRINK_CONFIRM_HOURS = 24
 
 
 @dataclass
@@ -161,28 +167,105 @@ def run_once(db_file, *, token: str | None = None) -> RunResult:
 
     # 安全阀：条数比上轮少一半以上，说明抓到的可能不完整。
     # 只挡住删除，新增和更新照常（万一真结束了，数据也还是对的）。
+    #
+    # ## 为什么要「连续两轮一致」才删（2026-11-29 修正）
+    #
+    # 只锁一轮的话，一次大面积的**正常**结束（例如服务停了 4 天，回来时
+    # 大半活动都过期了）会被永久判成「骤降」：上一轮 62 条、这轮 22 条，
+    # 22×2 < 62 永远成立，于是每次都被拦住、旧数据永远删不掉。
+    # 现在记下第一次的条数，下一轮如果还在同一量级（±20%）就认定是真的，
+    # 按实删除并清掉记录；否则继续保持「只增改不删」。
     suspicious = previous >= SHOCK_MIN and len(rows) * 2 < previous
+    confirmed = False
+    if suspicious:
+        confirmed = _shrink_confirmed(db_file, len(rows))
+        if confirmed:
+            _clear_shrink(db_file)
+        else:
+            _remember_shrink(db_file, len(rows))
+    else:
+        _clear_shrink(db_file)
 
     conn = connect(db_file)
     try:
-        stats = upsert_snapshot(conn, rows, now, allow_delete=not suspicious)
+        stats = upsert_snapshot(conn, rows, now, allow_delete=not suspicious or confirmed)
         total = count_activities(conn)
     finally:
         conn.close()
 
+    if suspicious and confirmed:
+        message = f"条数骤降但连续两轮一致（{len(rows)} 条），已按实删除 {stats.removed} 条"
+    elif suspicious:
+        message = (
+            f"条数骤降（上轮 {previous} → 本轮 {len(rows)}），已跳过删除；"
+            "下一轮仍在这个量级才会真删"
+        )
+    else:
+        message = ""
+
     result = RunResult(
         status="ok",
-        message="条数骤降，已跳过删除" if suspicious else "",
+        message=message,
         fetched=stats.fetched,
         added=stats.added,
         updated=stats.updated,
         removed=stats.removed,
         kept=stats.kept,
         total=total,
-        deleted_blocked=(previous - len(rows)) if suspicious else 0,
+        deleted_blocked=(previous - len(rows)) if suspicious and not confirmed else 0,
     )
     _record(db_file, result)
     return result
+
+
+def _read_shrink(conn) -> tuple[int, str]:
+    try:
+        count = int(get_setting(conn, SHRINK_PENDING_COUNT_KEY, "") or 0)
+    except (TypeError, ValueError):
+        count = 0
+    return count, get_setting(conn, SHRINK_PENDING_AT_KEY, "")
+
+
+def _remember_shrink(db_file, count: int) -> None:
+    conn = connect(db_file)
+    try:
+        set_setting(conn, SHRINK_PENDING_COUNT_KEY, str(count))
+        set_setting(conn, SHRINK_PENDING_AT_KEY, now_iso())
+    finally:
+        conn.close()
+
+
+def _clear_shrink(db_file) -> None:
+    conn = connect(db_file)
+    try:
+        set_setting(conn, SHRINK_PENDING_COUNT_KEY, "")
+        set_setting(conn, SHRINK_PENDING_AT_KEY, "")
+    finally:
+        conn.close()
+
+
+def _shrink_confirmed(db_file, count: int) -> bool:
+    """上一轮也在这个量级（±20%，至少 ±2 条）就认为「真的只剩这么多」。"""
+
+    conn = connect(db_file)
+    try:
+        pending, recorded_at = _read_shrink(conn)
+    finally:
+        conn.close()
+
+    if pending <= 0 or not recorded_at:
+        return False
+    try:
+        when = datetime.fromisoformat(recorded_at)
+    except ValueError:
+        return False
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=CHINA_TZ)
+    if datetime.now(CHINA_TZ) - when > timedelta(hours=SHRINK_CONFIRM_HOURS):
+        return False
+
+    tolerance = max(2, int(round(pending * 0.2)))
+    return abs(count - pending) <= tolerance
 
 
 def _sleep_interval(db_file, fixed: int | None, fallback: int) -> None:

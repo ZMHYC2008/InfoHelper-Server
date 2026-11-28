@@ -187,13 +187,13 @@ item 结构（`/v1/posts`）：
 ## 6. 当前状态（2026-11-28）
 
 - 数据库（v3，2026-11-28 实测）：**27 account / 886 article / 1137 feed / 45 activity**；
-  官网 19 个部门 / 657 篇，微信 8 个号 / 229 篇，二课 45 个未结束活动（31 报名中 + 14 即将开始）。
+  官网 19 个部门 / 657 篇，微信 8 个号 / 229 篇，二课 22 个未结束活动（2026-11-29 换 token 后重抓）。
   `feed.seq` 原值保留。
 - 2026-11-24 清理：删掉 `math`/`phy`/`ice` 三个空 account（0 篇）
   和 `hdu-news` 的 3 条页脚导航（领导信箱/微信公众号/省国防科工办）。
   现在**代码注册表与数据库完全一致**，没有 0 篇文章的 site account。
 - 微信内化完成：`app/wechat/` + `app/sync.py`，wechrss 进程/DB/ingest/enrich 全部移除。
-- 测试：**386 passed**（2026-11-28）。
+- 测试：**388 passed**（2026-11-28）。
 - **服务状态（2026-11-28 23:05）**：已按计划重启并部署到 `HEAD`。
   `healthz` 200、控制台 200、natapp `online`（`http://d8be88b8.natappfree.cc`，
   地址未变化，未重新发布）。22:17 那次是手动停机（控制台窗口关闭，
@@ -206,8 +206,9 @@ item 结构（`/v1/posts`）：
   - 结论：`-2041` 是上游**临时拒绝**（会自愈），我们的协议实现与 wechrss 一致；
     真正的差距是 wechrss 有「立即续期」按钮、我们没有，加上门闩必须人工解除，
     于是停摆 4 天。详见 [`known-issues.md`](known-issues.md) 本轮条目。
-- **二课**：`GET /v1/activities` 现在 `stale=true, last_status=auth`，
-  45 条是 11-24 的快照 —— 客户端按契约**不会删**本地数据，这是正确行为。
+- **二课**：token 已换新（23:58 用户提供）；`-2041` 复核同日查清——
+  上游是 **30 分钟不活动过期 + 滑动续期**，不是「44 分钟固定寿命」；
+  同步两轮后 `status=ok`，活动从 62 条（含 40 条早该消失的旧数据）收敛到 **22 条**。
 - **微信登录态**：`account_issue=risk_control`；风控门闩 `risk_pause_until`
   停在 **2026-11-24 19:12**（早已过期，但值非 0），**至今未解除** ——
   门闩的语义就是「到期也不自动探测」，这正是本轮加自检要暴露的那类问题。
@@ -439,7 +440,7 @@ wechrss 4.2.0 是完整 Flask 应用（Web UI + Scheduler + RSS/webhook/OPML/过
 | 请求体 | `{"activityStatuses":[8,9,10,11,12],"activityContentArray":[],"hostName":""}` |
 | 鉴权 | `Authorization: Bearer <token>`；无 token 302 到 CAS |
 | 返回 | `{"code":200,"total":37,"rows":[...]}`，**列表里就带 `txt` 全文和 `postId` 海报** |
-| token | 网页端 `localStorage.token`，JWT 无 `exp`，Redis 控，实测 ≥44 分钟 |
+| token | 网页端 `localStorage.token`（= `Admin-Token`），JWT 无 `exp`；30 分钟不活动过期 + 滑动续期（11-29 复核） |
 
 **关键字段**：`activityId`（19 位 nanoid，不是数字）、`activityName`、`txt`（活动介绍）、
 `postId`（海报完整 OSS URL）、`activityStartTime/EndTime`、`applyEndTime`、

@@ -418,3 +418,78 @@ def test_activity_detail_missing_returns_404(database: Path) -> None:
 def test_activities_api_requires_key(database: Path) -> None:
     client = make_client(database)
     assert client.get("/v1/activities").status_code == 401
+
+
+def test_shrink_confirms_after_two_identical_rounds(database: Path, monkeypatch) -> None:
+    """条数骤降要「连续两轮一致」才真删。
+
+    只锁一轮的话，服务停几天回来后大半活动正常结束，会被永久判成骤降：
+    上一轮 62 条、这轮 22 条，22×2 < 62 永远成立，旧数据永远删不掉。
+    """
+
+    conn = dbmod.connect(database)
+    try:
+        dbmod.set_setting(conn, erke_client.TOKEN_SETTING_KEY, "fake-token")
+        upsert_snapshot(conn, [sample(f"a{i}") for i in range(10)], dbmod.now_iso())
+    finally:
+        conn.close()
+
+    monkeypatch.setattr(
+        erke_client, "fetch_all", lambda *a, **k: [sample("a0"), sample("a1")]
+    )
+
+    first = erke_ingest.run_once(database)
+    assert first.status == "ok"
+    assert first.removed == 0
+    assert first.deleted_blocked == 8
+    assert "下一轮" in first.message
+
+    second = erke_ingest.run_once(database)
+    assert second.removed == 8
+    assert second.deleted_blocked == 0
+    assert "连续两轮一致" in second.message
+
+    conn = dbmod.connect(database)
+    try:
+        assert count_activities(conn) == 2
+        assert dbmod.get_setting(conn, erke_ingest.SHRINK_PENDING_COUNT_KEY, "") == ""
+    finally:
+        conn.close()
+
+
+def test_shrink_pending_resets_when_count_recovers(database: Path, monkeypatch) -> None:
+    """中途恢复正常就不要留着上次的骤降记录，否则几次波动会拼成一次「确认」。"""
+
+    conn = dbmod.connect(database)
+    try:
+        dbmod.set_setting(conn, erke_client.TOKEN_SETTING_KEY, "fake-token")
+        upsert_snapshot(conn, [sample(f"a{i}") for i in range(10)], dbmod.now_iso())
+    finally:
+        conn.close()
+
+    monkeypatch.setattr(
+        erke_client, "fetch_all", lambda *a, **k: [sample("a0"), sample("a1")]
+    )
+    assert erke_ingest.run_once(database).deleted_blocked == 8
+
+    # 恢复正常：这次不该记住任何东西
+    monkeypatch.setattr(
+        erke_client,
+        "fetch_all",
+        lambda *a, **k: [sample(f"a{i}") for i in range(10)],
+    )
+    assert erke_ingest.run_once(database).deleted_blocked == 0
+
+    conn = dbmod.connect(database)
+    try:
+        assert dbmod.get_setting(conn, erke_ingest.SHRINK_PENDING_COUNT_KEY, "") == ""
+    finally:
+        conn.close()
+
+    # 再次骤降：仍然是「第一次」，不能直接确认
+    monkeypatch.setattr(
+        erke_client, "fetch_all", lambda *a, **k: [sample("a0"), sample("a1")]
+    )
+    again = erke_ingest.run_once(database)
+    assert again.removed == 0
+    assert again.deleted_blocked == 8

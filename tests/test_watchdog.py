@@ -71,18 +71,19 @@ def write_meta(config, **values: object) -> None:
         conn.close()
 
 
-def healthy(config) -> None:
-    """所有渠道都在正常节奏上。"""
+def healthy(config, *, anchor: datetime | None = None) -> None:
+    """所有渠道都在正常节奏上（时间以东八区为准，默认锚在 NOW）。"""
 
+    anchor = anchor or NOW
     write_meta(
         config,
         risk_pause_until="0",
         account_issue="",
-        wechat_last_success_at=iso(NOW - timedelta(minutes=1)),
-        hdusite_last_success_at=iso(NOW - timedelta(minutes=5)),
+        wechat_last_success_at=iso(anchor - timedelta(minutes=1)),
+        hdusite_last_success_at=iso(anchor - timedelta(minutes=5)),
         erke_last_status="ok",
-        erke_last_run_at=iso(NOW - timedelta(minutes=5)),
-        erke_last_success_at=iso(NOW - timedelta(minutes=5)),
+        erke_last_run_at=iso(anchor - timedelta(minutes=5)),
+        erke_last_success_at=iso(anchor - timedelta(minutes=5)),
     )
 
 
@@ -389,7 +390,8 @@ def test_admin_health_exposes_issues(config):
 
 
 def test_admin_health_is_empty_when_everything_is_fine(config):
-    healthy(config)
+    # 这个接口不带 now 参数（走真实时间），所以心跳要按真实时间写，否则会「过期」
+    healthy(config, anchor=datetime.now(CHINA_TZ))
 
     with TestClient(create_admin_app(config)) as client:
         data = client.get("/api/health").json()
