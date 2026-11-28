@@ -508,7 +508,7 @@ local-server/
 │   ├── fetch_avatars.py  # 一次性抓账号头像（官网 favicon / 微信头像）
 │   ├── repair_urls.py    # 回填微信长链的 chksm
 │   └── check_*/e2e_*     # 过程脚本（多数已过期，见下）
-├── tests/                # pytest（380 个）
+├── tests/                # pytest（381 个）
 ├── docs/
 ├── data/                 # 运行时（info.db / credentials.json / login-qr.png / avatars）
 ├── logs/                 # supervisor.log(UTF-8) / sync.log、hdusite.log(GBK)
@@ -642,7 +642,7 @@ access_token = "你的 Gitee token"
 .\.venv\Scripts\python -m pytest
 ```
 
-当前 **380 个测试全部通过**（2026-11-28，二课渠道 + 运行自检）。
+当前 **381 个测试全部通过**（2026-11-28，二课渠道 + 运行自检）。
 `pytest.ini` 里限定了 `testpaths = tests`，`external/wechrss` 的自带测试不会混进来。
 
 ## 日志

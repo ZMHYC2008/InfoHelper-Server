@@ -542,7 +542,10 @@ def run_forever(config: AppConfig) -> None:
     while True:
         try:
             if pause_until(config) != 0:
-                time.sleep(3600)
+                # 门闩期间不发出站请求，但只睡一小段。
+                # 之前是 sleep(3600)：控制台点了「解除暂停」后，还得等最多一小时
+                # 才重新开始抓（2026-11-28 实测踩到）。每分钟读一次库的代价可以忽略。
+                time.sleep(60)
                 continue
 
             conn = connect(config.paths.db_file)

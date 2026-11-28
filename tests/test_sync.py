@@ -679,3 +679,41 @@ def test_run_once_honours_explicit_book_ids(tmp_path: Path, monkeypatch) -> None
 
     assert calls == ["MP_WXS_2"]
     assert [stats.book_id for stats in results] == ["MP_WXS_2"]
+
+
+def test_paused_loop_rechecks_gate_within_a_minute(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """门闩非 0 时不能睡满一小时。
+
+    2026-11-28 实测：控制台点了「解除暂停」，但 sync worker 卡在
+    `sleep(3600)` 里，最多要等一小时才重新开始抓。现在改成每分钟重读一次。
+    """
+
+    import time as time_module
+
+    config = make_config(tmp_path)
+    dbmod.init_db(config.paths.db_file)
+    set_pause_until(config, int(time_module.time()) + 3600)
+
+    sleeps: list[float] = []
+    paused_checks = {"n": 0}
+    real_pause = sync.pause_until
+
+    def counting_pause(cfg):
+        paused_checks["n"] += 1
+        return real_pause(cfg)
+
+    def fake_sleep(seconds):
+        sleeps.append(seconds)
+        if len(sleeps) >= 3:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(sync, "pause_until", counting_pause)
+    monkeypatch.setattr(sync.time, "sleep", fake_sleep)
+
+    with pytest.raises(KeyboardInterrupt):
+        sync.run_forever(config)
+
+    assert paused_checks["n"] >= 3, "被门闩挡住时也必须反复检查，不能一睡到底"
+    assert sleeps and all(seconds <= 60 for seconds in sleeps), sleeps
