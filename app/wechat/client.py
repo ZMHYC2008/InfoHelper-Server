@@ -139,7 +139,10 @@ def check_weread_error(payload: dict[str, Any]) -> None:
     if code == -2012:
         raise AuthExpiredError(f"微信读书登录状态失效: {msg or code}")
     if code in {-2041, -2010}:
-        raise RiskControlError(f"微信读书返回风控/限频错误 {code}: {msg or code}")
+        raise RiskControlError(
+            f"微信读书拒绝了本次请求（{code}）：可能是临时限流/风控，"
+            "也可能只是会话需要处理；上游不会说明是哪一种。"
+        )
     raise FetcherError(f"微信读书接口错误 {code}: {msg or code}")
 
 

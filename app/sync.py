@@ -567,6 +567,41 @@ def run_forever(config: AppConfig) -> None:
             time.sleep(300)
 
 
+def refresh_credentials(config: AppConfig) -> dict:
+    """立刻续期一次凭证（等价于 wechrss 控制台的「立即续期」）。
+
+    ## 为什么需要一个人工入口
+
+    微信读书对 `/mp/chapters` 的拒绝有两种完全不同的原因，但只给同一个码类：
+
+    - 真的临时限流/风控；
+    - 会话需要处理（wechrss 里表现为「需要处理连接」，点一下「立即续期」就好）。
+
+    上游不会说明是哪一种，本地也无法区分。所以保留"不自动重试"的保守策略
+    （见 `docs/archive/wechat-risk-analysis.md` 的建议 2），但把「立即续期」
+    做成一个明确的人工动作——这正是 2026-11-28 用户在原版 wechrss 里
+    用来恢复的按钮。
+
+    续期失败时抛 `WeReadAuthError` / `RiskControlError` / `FetcherError`，
+    由调用方决定怎么展示；这里只负责「续期 + 写回凭证文件」。
+    """
+
+    store = CredentialStore(config.wechrss.credentials)
+    record = store.get_record()
+    auth = WeReadAuthClient(timeout=config.wechrss.timeout_seconds)
+    refreshed = auth.refresh(record)
+    store.save_record(refreshed)
+    return {
+        "vid": refreshed.vid,
+        "name": refreshed.name,
+        "profile": refreshed.profile,
+        "updated_at": refreshed.updatedAt,
+        # 上游可能直接返回同一个 token（说明会话本来就有效），把它区分出来，
+        # 免得用户看到"续期成功"却以为 token 换了。
+        "token_changed": refreshed.accessToken != record.accessToken,
+    }
+
+
 def run_login(config: AppConfig) -> int:
     """扫码登录：二维码存成 PNG，终端轮询直到成功/过期。
 
@@ -606,6 +641,11 @@ def main() -> None:
     parser.add_argument("--book", default=None, help="只同步一个 book_id")
     parser.add_argument("--login", action="store_true", help="扫码登录微信读书")
     parser.add_argument(
+        "--refresh",
+        action="store_true",
+        help="立即续期一次凭证（不扫码，等价于控制台的「立即续期」）",
+    )
+    parser.add_argument(
         "--resume",
         action="store_true",
         help="手动解除风控暂停（确认上游已恢复再执行）",
@@ -628,6 +668,16 @@ def main() -> None:
 
     if args.login:
         raise SystemExit(run_login(config))
+
+    if args.refresh:
+        try:
+            result = refresh_credentials(config)
+        except (WeReadAuthError, FetcherError) as exc:
+            print(f"续期失败：{exc}")
+            raise SystemExit(1)
+        changed = "拿到新 token" if result["token_changed"] else "token 未变化（会话本来就有效）"
+        print(f"续期成功：{result['name'] or result['vid']}，{changed}")
+        return
 
     if args.resume:
         resume(config)

@@ -42,7 +42,7 @@ from app.db import (
 )
 from app.sync import (
     SYNC_INTERVAL_KEY, SYNC_QUIET_KEY, pause_until, read_sync_defaults, resume,
-    shared_limiter,
+    refresh_credentials, shared_limiter,
 )
 from app.hdusite.ingest import (
     INTERVAL_MAX,
@@ -54,7 +54,7 @@ from app.erke import client as erke_client
 from app.erke import ingest as erke_ingest
 from app.wechat.auth import CredentialStore, LoginManager, WeReadAuthClient
 from app.wechat.client import WeReadMobileClient, article_url_from_mpinfo
-from app.wechat.errors import FetcherError
+from app.wechat.errors import FetcherError, WeReadAuthError
 from app.wechat.identity import resolve_article_identity
 
 CHINA_TZ = timezone(timedelta(hours=8))
@@ -912,6 +912,22 @@ def create_admin_app(config: AppConfig) -> FastAPI:
             manager = _login_manager(config)
             manager.cancel()
             return {"ok": True, "state": manager.status()}
+
+    @app.post("/api/credentials/refresh")
+    def credentials_refresh() -> dict[str, Any]:
+        """立即续期（等价于 wechrss 的「立即续期」），不扫码、不解除风控门闩。
+
+        -2041 有两副面孔：真的限流，或者只是会话需要处理。上游不区分，
+        本地也不自动重试（见 archive/wechat-risk-analysis.md 建议 2），
+        所以把这个动作交给用户点。
+        """
+
+        with _login_lock:
+            try:
+                result = refresh_credentials(config)
+            except (WeReadAuthError, FetcherError) as exc:
+                raise HTTPException(502, f"续期失败：{exc}") from exc
+        return {"ok": True, **result}
 
     # ---------------------------------------------------------------- 请求治理
 

@@ -33,3 +33,44 @@ def test_logs_missing_file_is_an_empty_result(client):
     response = client.get("/api/logs")
     assert response.status_code == 200
     assert response.json() == {"ok": True, "name": "supervisor", "lines": []}
+
+
+# ---------------------------------------------------------------- 立即续期
+
+def test_credentials_refresh_endpoint_returns_result(client, monkeypatch):
+    import app.admin.server as admin_server
+
+    monkeypatch.setattr(
+        admin_server,
+        "refresh_credentials",
+        lambda config: {
+            "vid": "939678785",
+            "name": "测试号",
+            "profile": "eink-2.1.2",
+            "updated_at": 1_800_000_000,
+            "token_changed": False,
+        },
+    )
+
+    response = client.post("/api/credentials/refresh")
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["ok"] is True
+    assert payload["vid"] == "939678785"
+    assert payload["token_changed"] is False
+
+
+def test_credentials_refresh_endpoint_maps_auth_error_to_502(client, monkeypatch):
+    import app.admin.server as admin_server
+    from app.wechat.errors import WeReadAuthError
+
+    def boom(config):
+        raise WeReadAuthError("当前会话设备画像不支持续期，请重新扫码")
+
+    monkeypatch.setattr(admin_server, "refresh_credentials", boom)
+
+    response = client.post("/api/credentials/refresh")
+
+    assert response.status_code == 502
+    assert "续期失败" in response.json()["detail"]

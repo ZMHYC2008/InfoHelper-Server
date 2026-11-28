@@ -717,3 +717,105 @@ def test_paused_loop_rechecks_gate_within_a_minute(
 
     assert paused_checks["n"] >= 3, "被门闩挡住时也必须反复检查，不能一睡到底"
     assert sleeps and all(seconds <= 60 for seconds in sleeps), sleeps
+
+
+# ---------------------------------------------------------------- 立即续期
+
+def test_refresh_credentials_writes_back_new_token(tmp_path: Path, monkeypatch) -> None:
+    """续期成功后要落盘，并且能区分「拿到新 token」和「token 没变」。"""
+
+    from dataclasses import replace
+
+    from app.wechat.models import WeReadCredentials
+
+    config = make_config(tmp_path)
+    dbmod.init_db(config.paths.db_file)
+    store = sync.CredentialStore(config.wechrss.credentials)
+    store.save_record(
+        WeReadCredentials(
+            vid="939678785",
+            accessToken="old-token",
+            refreshToken="r" * 20,
+            deviceId="eink" + "0" * 28,
+            profile="eink-2.1.2",
+            name="测试号",
+        )
+    )
+
+    class FakeAuth:
+        def __init__(self, timeout=None):
+            self.timeout = timeout
+
+        def refresh(self, record):
+            return replace(record, accessToken="new-token", updatedAt=1_800_000_000)
+
+    monkeypatch.setattr(sync, "WeReadAuthClient", FakeAuth)
+
+    result = sync.refresh_credentials(config)
+
+    assert result["token_changed"] is True
+    assert result["vid"] == "939678785"
+    assert sync.CredentialStore(config.wechrss.credentials).get_record().accessToken == "new-token"
+
+
+def test_refresh_credentials_reports_unchanged_token(tmp_path: Path, monkeypatch) -> None:
+    """上游经常直接返回同一个 token：这也要算续期成功，但不能谎称换了 token。"""
+
+    from app.wechat.models import WeReadCredentials
+
+    config = make_config(tmp_path)
+    dbmod.init_db(config.paths.db_file)
+    store = sync.CredentialStore(config.wechrss.credentials)
+    store.save_record(
+        WeReadCredentials(
+            vid="939678785",
+            accessToken="same-token",
+            refreshToken="r" * 20,
+            deviceId="eink" + "0" * 28,
+            profile="eink-2.1.2",
+        )
+    )
+
+    class FakeAuth:
+        def __init__(self, timeout=None):
+            pass
+
+        def refresh(self, record):
+            return record
+
+    monkeypatch.setattr(sync, "WeReadAuthClient", FakeAuth)
+
+    result = sync.refresh_credentials(config)
+
+    assert result["token_changed"] is False
+    assert sync.CredentialStore(config.wechrss.credentials).get_record().accessToken == "same-token"
+
+
+def test_refresh_credentials_propagates_auth_error(tmp_path: Path, monkeypatch) -> None:
+    """续期失败不能被吞掉，CLI / 控制台都要看到原因。"""
+
+    from app.wechat.models import WeReadCredentials
+
+    config = make_config(tmp_path)
+    dbmod.init_db(config.paths.db_file)
+    sync.CredentialStore(config.wechrss.credentials).save_record(
+        WeReadCredentials(
+            vid="939678785",
+            accessToken="old",
+            refreshToken="r" * 20,
+            deviceId="eink" + "0" * 28,
+            profile="eink-2.1.2",
+        )
+    )
+
+    class FailingAuth:
+        def __init__(self, timeout=None):
+            pass
+
+        def refresh(self, record):
+            raise WeReadAuthError("当前会话设备画像不支持续期")
+
+    monkeypatch.setattr(sync, "WeReadAuthClient", FailingAuth)
+
+    with pytest.raises(WeReadAuthError):
+        sync.refresh_credentials(config)

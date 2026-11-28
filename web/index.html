@@ -90,8 +90,9 @@
         <h3>微信扫码登录</h3><p class="small">未登录或凭证失效时，请重新扫码。</p>
         <p id="login-state" role="status">正在读取登录状态…</p>
         <img id="login-qr" alt="微信扫码登录二维码" hidden>
-        <div class="toolbar"><button class="primary" id="login-start" disabled>开始扫码登录</button><button id="login-cancel" aria-describedby="login-cancel-hint" disabled>取消登录</button></div>
+        <div class="toolbar"><button class="primary" id="login-start" disabled>开始扫码登录</button><button id="login-cancel" aria-describedby="login-cancel-hint" disabled>取消登录</button><button id="cred-refresh">立即续期</button></div>
         <p class="small" id="login-cancel-hint">正在读取登录状态…</p>
+        <p class="small">「立即续期」不扫码、只刷新会话。上游返回 -2041 时先点它；仍然不行再等一段时间，不要反复点。</p>
         <p class="message" id="login-message" role="status"></p>
       </article>
       <article class="card">

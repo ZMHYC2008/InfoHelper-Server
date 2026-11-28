@@ -202,6 +202,9 @@ curl "http://127.0.0.1/v1/activities/erke:<activityId>" -H "X-API-Key: <key>"
 # 扫码登录（二维码存 data/login-qr.png）
 .\.venv\Scripts\python -m app.sync --login
 
+# 立即续期：不扫码，只刷新会话（等价于控制台的「立即续期」）
+.\.venv\Scripts\python -m app.sync --refresh
+
 # 同步所有微信账号（或只同步一个）
 .\.venv\Scripts\python -m app.sync --once
 .\.venv\Scripts\python -m app.sync --once --book MP_WXS_3073501248
@@ -218,8 +221,12 @@ curl "http://127.0.0.1/v1/activities/erke:<activityId>" -H "X-API-Key: <key>"
 
 - 只读 由 `[wechrss].credentials` 指定的本地凭证（默认 `data/credentials.json`）；扫码登录与续期可更新它。
 - 文章只发 `new`；重复抓到的直接跳过。
-- 登录失效返回 `auth_expired`，风控返回 `risk_control`，都写 `app_meta.account_issue`；
+- 登录失效返回 `auth_expired`，上游拒绝返回 `risk_control`，都写 `app_meta.account_issue`；
   风控还会写 `app_meta.risk_pause_until`（epoch 秒），门闩非 0 时整段停机。
+- **`-2041` / `-2010` 有两种可能**：真的临时限流，或者只是会话需要处理
+  （原版 wechrss 里表现为「需要处理连接」）。上游不区分，本地也不自动重试；
+  先到「抓取与登录」点 **「立即续期」**，仍然不行再等一段时间——
+  2026-11-28 实测：同一份凭证在 `-2041` 之后约 40 分钟自愈，续期返回的仍是同一个 token。
 - 一个号触发 `auth_expired` / `risk_control` / `paused` 会**中断本轮**剩余到期号。
 - 摘要/封面缺失不自动补；控制台提供单条 / 批量「补全」按钮。
 - 所有 WeRead 请求串行过同一个限速器，默认 **2 秒/请求**（`request_interval_seconds`，
@@ -385,7 +392,8 @@ log_retention_days = 30
 
 - 「设置」放**微信**全局周期、微信禁止时段、**官网抓取周期**、**二课抓取周期与 token**、
   恢复默认、解除风控暂停；
-- 「账号」可改**微信**单号的周期/时段/下次抓取；官网行只读（跟随全局）；
+- 「抓取与登录」有**「立即续期」**（不扫码、只刷新会话）和扫码登录；
+  上游返回 `-2041` 时先点它，别反复重试；
 - 微信账号的「下次抓取」**留空 = 保持当前排期**，要停就勾该行的「暂停」；
 - 「文章」支持单条和批量补全摘要/URL/封面；
 - 时间统一显示成 `YYYY-MM-DD HH:MM`（只有日期时不显示 `00:00`）；
@@ -508,7 +516,7 @@ local-server/
 │   ├── fetch_avatars.py  # 一次性抓账号头像（官网 favicon / 微信头像）
 │   ├── repair_urls.py    # 回填微信长链的 chksm
 │   └── check_*/e2e_*     # 过程脚本（多数已过期，见下）
-├── tests/                # pytest（381 个）
+├── tests/                # pytest（386 个）
 ├── docs/
 ├── data/                 # 运行时（info.db / credentials.json / login-qr.png / avatars）
 ├── logs/                 # supervisor.log(UTF-8) / sync.log、hdusite.log(GBK)
@@ -642,7 +650,7 @@ access_token = "你的 Gitee token"
 .\.venv\Scripts\python -m pytest
 ```
 
-当前 **381 个测试全部通过**（2026-11-28，二课渠道 + 运行自检）。
+当前 **386 个测试全部通过**（2026-11-28，二课渠道 + 运行自检）。
 `pytest.ini` 里限定了 `testpaths = tests`，`external/wechrss` 的自带测试不会混进来。
 
 ## 日志

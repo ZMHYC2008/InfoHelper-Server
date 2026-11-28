@@ -527,6 +527,30 @@ $("#login-cancel")?.addEventListener("click", async () => {
   }
 });
 
+/* 立即续期：不扫码，只刷新会话。
+ * 上游 -2041 既可能是限流也可能只是会话要处理，本地分不清，
+ * 所以保留这个人工动作（原版 wechrss 的「立即续期」）。 */
+$("#cred-refresh")?.addEventListener("click", async (event) => {
+  const button = event.currentTarget;
+  button.disabled = true;
+  setMessage("#login-message", "续期中…");
+  try {
+    const data = await api("/api/credentials/refresh", { method: "POST" });
+    const who = data.name || data.vid || "";
+    setMessage(
+      "#login-message",
+      data.token_changed
+        ? `续期成功：拿到新 token（${who}）`
+        : `续期成功：上游确认会话仍然有效，token 未变化（${who}）`
+    );
+    refreshLogin();
+  } catch (err) {
+    setMessage("#login-message", `续期失败：${err.message}`, true);
+  } finally {
+    button.disabled = false;
+  }
+});
+
 /* ---------------------------------------------------------------- 同步 */
 
 function setSyncScope() {

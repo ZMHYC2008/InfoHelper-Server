@@ -193,14 +193,19 @@ item 结构（`/v1/posts`）：
   和 `hdu-news` 的 3 条页脚导航（领导信箱/微信公众号/省国防科工办）。
   现在**代码注册表与数据库完全一致**，没有 0 篇文章的 site account。
 - 微信内化完成：`app/wechat/` + `app/sync.py`，wechrss 进程/DB/ingest/enrich 全部移除。
-- 测试：**381 passed**（2026-11-28）。
+- 测试：**386 passed**（2026-11-28）。
 - **服务状态（2026-11-28 23:05）**：已按计划重启并部署到 `HEAD`。
   `healthz` 200、控制台 200、natapp `online`（`http://d8be88b8.natappfree.cc`，
   地址未变化，未重新发布）。22:17 那次是手动停机（控制台窗口关闭，
   `code=3221225786` 即 `0xC000013A`）。
-- **23:02 解除风控门闩后的实测**：手动同步第一个号就再次拿到
-  `risk_control -2041`，门闩被自动重新架上到 **11-29 05:02**。
-  结论：**上游仍在风控，不是本地配置问题**，只能等；到期后仍要人工确认再 resume。
+- **`-2041` 复核（23:38–23:42，结论已修正）**：
+  - 23:02 手动同步第一个号就拿到 `risk_control -2041`，门闩自动重架到 11-29 05:02；
+  - 23:38 同一份凭证直接打 `/mp/chapters` **成功**（`errcode=None`）；
+  - 23:39 续期成功但**返回同一个 accessToken** → 不是 token 过期；
+  - 23:42 `app.sync --once` 跑全部 8 个号 → **全 ok，5 篇新文章**。
+  - 结论：`-2041` 是上游**临时拒绝**（会自愈），我们的协议实现与 wechrss 一致；
+    真正的差距是 wechrss 有「立即续期」按钮、我们没有，加上门闩必须人工解除，
+    于是停摆 4 天。详见 [`known-issues.md`](known-issues.md) 本轮条目。
 - **二课**：`GET /v1/activities` 现在 `stale=true, last_status=auth`，
   45 条是 11-24 的快照 —— 客户端按契约**不会删**本地数据，这是正确行为。
 - **微信登录态**：`account_issue=risk_control`；风控门闩 `risk_pause_until`
@@ -472,6 +477,8 @@ supervisor 第 7 个子进程（`logs/erke.log`）、`[erke]` 配置段。
 | 三个 worker 写「最近成功时间」心跳 | `app/sync.py` / `app/hdusite/ingest.py` / `app/erke/ingest.py` |
 | `/api/health` 带 `issues`；页面顶部红条 | `app/admin/server.py` / `web/*` |
 | 26 个用例（判定 / 去重 / 心跳 / 接口 / 循环） | `tests/test_watchdog.py` |
+| 「立即续期」入口（控制台按钮 + `--refresh` + 接口） | `app/sync.py` / `app/admin/server.py` / `web/*` |
+| 5 个用例（续期写回 / token 未变 / 失败透传 / 接口成功 / 502） | `tests/test_sync.py` / `tests/test_admin.py` |
 | 文档：README 补二课与自检、修数字；本节 | `README.md` / 本文件 |
 
 **顺带修掉**：`run_forever` 在门闩期间从 `sleep(3600)` 改成 `sleep(60)`。
