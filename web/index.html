@@ -34,6 +34,10 @@
     <div id="status-cards" class="grid metrics" aria-live="polite"></div>
     <div class="grid panels">
       <article class="card">
+        <h3>渠道健康</h3>
+        <div id="channel-health" class="channel-health" aria-live="polite">加载中…</div>
+      </article>
+      <article class="card">
         <h3>微信抓取策略</h3>
         <dl class="facts"><dt>全局周期</dt><dd id="status-interval">—</dd><dt>全局禁止时段（北京时间）</dt><dd id="status-quiet">—</dd><dt>风控门闩</dt><dd id="status-risk">—</dd></dl>
         <div class="toolbar"><button data-go="settings">调整策略</button><button class="danger" id="status-resume" data-resume hidden>解除风控暂停</button></div>
@@ -142,11 +146,23 @@
   <section id="view-requests">
     <div class="page-heading"><div><h2>请求治理</h2><p>查看近期 API 请求，管理 IP 封禁。</p></div></div>
     <article class="card"><h3>请求统计</h3><form id="request-query" class="toolbar"><label>统计窗口（小时）<input id="req-hours" type="number" value="24" min="1" max="720" required></label><button class="primary">查询</button></form><div id="request-cards" class="grid metrics"></div></article>
+    <article class="card"><h3>按小时请求量（最近 24 小时）</h3><div id="hour-chart" class="hour-chart" aria-live="polite"></div></article>
     <article class="card"><h3>IP 封禁</h3><form id="ban-form" class="toolbar"><label>IP 地址<input id="ban-ip" required></label><label>时长（秒）<input id="ban-seconds" type="number" value="3600" min="1" required></label><button class="danger">封禁</button></form><p class="message" id="request-message" role="status"></p><div class="table-wrap"><table><thead><tr><th>IP</th><th>原因</th><th>到期</th><th>操作</th></tr></thead><tbody id="ban-rows"></tbody></table></div></article>
   </section>
   <section id="view-logs">
     <div class="page-heading"><div><h2>日志</h2><p>读取本地服务的最近日志。</p></div></div>
-    <article class="card"><form id="log-query" class="toolbar"><label>进程<select id="log-name"><option>supervisor</option><option>sync</option><option>hdusite</option><option>server</option><option>admin</option></select></label><label>行数<input id="log-lines" type="number" value="200" min="10" max="2000" required></label><button class="primary">刷新</button></form><pre id="log-output" class="log"></pre></article>
+    <article class="card">
+      <form id="log-query" class="toolbar">
+        <label>进程<select id="log-name"><option>supervisor</option><option>sync</option><option>hdusite</option><option>server</option><option>admin</option></select></label>
+        <label>行数<input id="log-lines" type="number" value="200" min="10" max="2000" required></label>
+        <label>级别<select id="log-level"><option value="">全部</option><option value="INFO">INFO</option><option value="WARNING">WARNING</option><option value="ERROR">ERROR</option></select></label>
+        <label>关键字<input id="log-filter" placeholder="大小写不敏感" size="18"></label>
+        <label class="checkbox"><input id="log-auto" type="checkbox">自动刷新（5 秒）</label>
+        <button class="primary">刷新</button>
+      </form>
+      <p id="log-count" class="small">—</p>
+      <pre id="log-output" class="log"></pre>
+    </article>
   </section>
   <section id="view-config">
     <div class="page-heading"><div><h2>配置</h2><p>只读查看启动配置中公开的字段；运行时调度策略请到「设置」。</p></div><button id="config-refresh">刷新</button></div>

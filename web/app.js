@@ -5,6 +5,9 @@ const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
 
 let loginTimer = null;
 let syncTimer = null;
+let logTimer = null;   // 日志页「自动刷新」的定时器
+let logLines = [];     // 最近一次拉到的原始行；级别/关键字过滤在前端做
+let logBusy = false;
 let currentAccounts = [];
 
 function esc(value) {
@@ -79,6 +82,8 @@ const renderers = {
 };
 
 function showView(name) {
+  // 日志页的自动刷新只在日志页跑：切走就停，免得后台一直请求。
+  if (name !== "logs") stopLogAuto();
   $$("nav button").forEach((b) =>
     b.classList.toggle("active", b.dataset.view === name)
   );
@@ -122,6 +127,52 @@ async function refreshHealth() {
   }
 }
 
+/* ---------------------------------------------------------------- 渠道健康 */
+
+/* /api/health 的 issues 按渠道分组：顶部红条只回答「有没有问题」，
+ * 这张卡片回答「哪个渠道、具体什么毛病」。 */
+const CHANNEL_NAMES = { wechat: "微信", site: "官网", erke: "二课" };
+
+function channelHealthRow(channel, issues) {
+  const mine = issues.filter((item) => item.channel === channel);
+  const hasError = mine.some((item) => item.severity !== "warning");
+  const state = !mine.length
+    ? `<span class="health-state ok">正常</span>`
+    : `<span class="health-state ${hasError ? "error" : "warning"}">${
+        hasError ? "异常" : "警告"
+      }</span>`;
+  const details = mine.length
+    ? `<ul class="health-issues">${mine
+        .map(
+          (item) =>
+            `<li class="${esc(item.severity)}">${esc(item.message)}<span class="small">（${esc(item.code)}）</span></li>`
+        )
+        .join("")}</ul>`
+    : "";
+  return `<div class="health-row"><div class="health-name"><span>${esc(
+    CHANNEL_NAMES[channel] || channel
+  )}</span>${state}</div>${details}</div>`;
+}
+
+async function loadChannelHealth() {
+  const box = $("#channel-health");
+  if (!box) return;
+  try {
+    const data = await api("/api/health");
+    const issues = data.issues || [];
+    // 已知三个渠道固定列出（没有 issue 也要显示「正常」），未知渠道追加在后面。
+    const channels = ["wechat", "site", "erke"];
+    issues.forEach((item) => {
+      if (item.channel && !channels.includes(item.channel)) channels.push(item.channel);
+    });
+    box.innerHTML = channels
+      .map((channel) => channelHealthRow(channel, issues))
+      .join("");
+  } catch (err) {
+    box.innerHTML = `<p class="message error">读取失败：${esc(err.message)}</p>`;
+  }
+}
+
 /* ---------------------------------------------------------------- 风控暂停 */
 
 async function resumePause(button) {
@@ -154,6 +205,7 @@ function setResumeVisible(paused) {
 
 async function refreshStatus() {
   const cards = $("#status-cards");
+  loadChannelHealth(); // 单独取，/api/status 失败也不影响这张卡片
   try {
     const data = await api("/api/status");
     cards.innerHTML = [
@@ -394,12 +446,12 @@ async function loadPosts() {
           item.summary_status === "pending" || item.url_status === "pending";
         return `
       <tr>
-        <td><a href="${esc(item.url || "#")}" target="_blank" rel="noreferrer">${esc(item.title || "(无标题)")}</a>
+        <td><a href="${esc(item.url || "#")}" target="_blank" rel="noreferrer" title="${esc(item.title || "(无标题)")}">${esc(item.title || "(无标题)")}</a>
           <div class="small mono">${esc(item.article_key)}</div></td>
         <td>${esc(item.account_name)}<div class="small">${esc(item.channel)}</div></td>
         <td class="small">发布：${fmtDate(item.published_at)}<div class="small">入库：${fmtDate(item.first_seen_at)}</div></td>
         <td class="small">${esc(item.summary || "")}</td>
-        <td class="small">${item.url ? `<a href="${esc(item.url)}" target="_blank" rel="noreferrer">打开</a>` : "无链接"}
+        <td class="small">${item.url ? `<a href="${esc(item.url)}" target="_blank" rel="noreferrer">打开</a> <button type="button" class="ghost copy-url" data-copy-url="${esc(item.url)}">复制</button>` : "无链接"}
           ${item.cover_url ? `<div class="small">有封面</div>` : ""}</td>
         <td>${badge(item.summary_status)}<br>${badge(item.url_status)}</td>
         <td><button class="ghost" data-enrich="${esc(item.article_key)}" data-pending="${pending ? 1 : 0}">补全</button></td>
@@ -408,6 +460,9 @@ async function loadPosts() {
       .join("");
     $$("[data-enrich]", rows).forEach((btn) =>
       btn.addEventListener("click", () => enrich(btn))
+    );
+    $$("[data-copy-url]", rows).forEach((btn) =>
+      btn.addEventListener("click", () => copyUrl(btn))
     );
   } catch (err) {
     setMessage("#post-message", `错误：${err.message}`, true);
@@ -435,6 +490,21 @@ async function enrich(btn) {
       btn.disabled = false;
       btn.textContent = "补全";
     }, 2000);
+  }
+}
+
+/* 「原文链接」旁的复制：控制台是 http://127.0.0.1，属安全上下文，
+ * 现代浏览器都能写剪贴板；写不了（旧浏览器/权限被拒）就让人手动复制。 */
+async function copyUrl(button) {
+  const url = button.dataset.copyUrl || "";
+  try {
+    await navigator.clipboard.writeText(url);
+    button.textContent = "已复制";
+    setTimeout(() => {
+      button.textContent = "复制";
+    }, 1200);
+  } catch (err) {
+    alert(`复制失败，请手动复制：\n${url}`);
   }
 }
 
@@ -819,6 +889,45 @@ $("#erke-sync")?.addEventListener("click", async () => {
 
 /* ---------------------------------------------------------------- 请求治理 */
 
+/* 按小时请求量：纯 div + 高度百分比，不引图表库。
+ * 数据固定是最近 24 小时（后端已补齐没有请求的小时）。 */
+function renderHourChart(rows) {
+  const box = $("#hour-chart");
+  if (!box) return;
+  if (!rows || !rows.length) {
+    box.innerHTML = `<p class="small">没有数据：后端还没返回 by_hour（该字段要等控制台进程重启后才生效）。</p>`;
+    return;
+  }
+  const counts = rows.map((row) => row.count);
+  const peak = Math.max(...counts);
+  const total = counts.reduce((sum, n) => sum + n, 0);
+  const peakIndex = counts.indexOf(peak);
+  const fmtHour = (value) => String(value || "").slice(0, 16).replace("T", " ");
+  const bars = rows
+    .map((row, index) => {
+      const height = peak > 0 ? Math.round((row.count / peak) * 100) : 0;
+      const isPeak = index === peakIndex && peak > 0;
+      // 每 3 小时标一次，末尾补一个，避免 24 个标签挤在一起
+      const label =
+        index % 3 === 0 || index === rows.length - 1
+          ? String(row.hour || "").slice(11, 13)
+          : "";
+      return `<div class="hour-col${isPeak ? " peak" : ""}" title="${esc(
+        fmtHour(row.hour)
+      )} · ${esc(row.count)} 次">
+        <div class="hour-track"><div class="hour-bar" style="height:${height}%">${
+        isPeak ? `<span class="hour-value">${esc(row.count)}</span>` : ""
+      }</div></div>
+        <span class="hour-label">${esc(label)}</span>
+      </div>`;
+    })
+    .join("");
+  box.innerHTML = `<p class="small hour-summary">24 小时合计 ${esc(total)} 次；峰值 ${esc(
+    peak
+  )} 次/小时（${esc(fmtHour(rows[peakIndex].hour))}）。悬停柱子看具体数值。</p>
+    <div class="hour-bars">${bars}</div>`;
+}
+
 async function loadRequests() {
   const hours = Number($("#req-hours").value) || 24;
   try {
@@ -833,6 +942,7 @@ async function loadRequests() {
           `<div class="card"><div class="label">${esc(label)}</div><div class="value">${esc(value)}</div></div>`
       )
       .join("");
+    renderHourChart(data.by_hour || []);
 
     const bans = await api("/api/bans");
     $("#ban-rows").innerHTML = bans.items.length
@@ -882,16 +992,49 @@ $("#ban-form")?.addEventListener("submit", async (event) => {
 
 /* ---------------------------------------------------------------- 日志 / 配置 */
 
+/* 后端只认进程名和行数，过滤全在前端做：
+ * 自动刷新一次只发一个请求，改过滤器不必再打后端。 */
+function renderLogs() {
+  const level = $("#log-level").value;
+  const keyword = $("#log-filter").value.trim().toLowerCase();
+  const out = $("#log-output");
+  const shown = logLines.filter((line) => {
+    if (level && !line.includes(`[${level}]`)) return false;
+    if (keyword && !String(line).toLowerCase().includes(keyword)) return false;
+    return true;
+  });
+  $("#log-count").textContent = `显示 ${shown.length} / 共 ${logLines.length} 行`;
+  if (shown.length) {
+    out.textContent = shown.join("\n");
+  } else {
+    out.textContent = logLines.length ? "（没有匹配的行）" : "（日志为空）";
+  }
+}
+
+function stopLogAuto() {
+  if (logTimer) clearInterval(logTimer);
+  logTimer = null;
+  const box = $("#log-auto");
+  if (box) box.checked = false;
+}
+
 async function loadLogs() {
   const name = $("#log-name").value;
   const lines = Number($("#log-lines").value) || 200;
   const out = $("#log-output");
+  if (logBusy) return; // 自动刷新时上一轮还没回来就跳过这一轮
+  logBusy = true;
   out.textContent = "加载中…";
   try {
     const data = await api(`/api/logs?name=${encodeURIComponent(name)}&lines=${lines}`);
-    out.textContent = data.lines.length ? data.lines.join("\n") : "（日志为空）";
+    logLines = data.lines || [];
+    renderLogs();
   } catch (err) {
+    logLines = [];
+    $("#log-count").textContent = "";
     out.textContent = `错误：${err.message}`;
+  } finally {
+    logBusy = false;
   }
 }
 
@@ -899,6 +1042,20 @@ $("#log-query")?.addEventListener("submit", (event) => {
   event.preventDefault();
   loadLogs();
 });
+
+$("#log-auto")?.addEventListener("change", (event) => {
+  if (!event.target.checked) {
+    stopLogAuto();
+    return;
+  }
+  if (logTimer) clearInterval(logTimer); // 防御：重复勾选不要起两个定时器
+  logTimer = setInterval(loadLogs, 5000);
+  loadLogs(); // 勾上先刷一次，不用干等 5 秒
+});
+
+// 改过滤器立刻重排，不等下一次自动刷新
+$("#log-level")?.addEventListener("change", renderLogs);
+$("#log-filter")?.addEventListener("input", renderLogs);
 
 async function loadConfig() {
   const out = $("#config-output");

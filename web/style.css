@@ -195,3 +195,69 @@ a { color: var(--accent); }
   line-height: 1.6;
   resize: vertical;
 }
+/* ---------------------------------------------------------------- 渠道健康 */
+
+/* 总览页「渠道健康」卡片：三个渠道各一行；有 issue 的标红并逐条列出原因。 */
+.channel-health { display: grid; gap: 8px; }
+.health-row { border-top: 1px solid var(--line); padding-top: 8px; font-size: 13px; }
+.health-row:first-child { border-top: none; padding-top: 0; }
+.health-name { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; font-weight: 600; }
+.health-state { font-size: 12px; font-weight: 600; }
+.health-state.ok { color: var(--ok); }
+.health-state.warning { color: var(--warn); }
+.health-state.error { color: var(--danger); }
+.health-issues { margin: 4px 0 0; padding-left: 18px; color: var(--danger); font-size: 12px; }
+.health-issues li { margin-top: 2px; }
+.health-issues li.warning { color: var(--warn); }
+
+/* ---------------------------------------------------------------- 按小时请求量 */
+
+/* 纯 div + 高度百分比，不引图表库；24 根柱子，峰值那根用橙色并标数值。 */
+.hour-chart { overflow-x: auto; }
+.hour-summary { margin: 0 0 10px; }
+.hour-bars { display: flex; align-items: flex-end; gap: 3px; height: 160px; padding-top: 18px; min-width: 560px; }
+.hour-col { flex: 1 1 0; height: 100%; display: flex; flex-direction: column; justify-content: flex-end; }
+.hour-track { flex: 1; display: flex; align-items: flex-end; }
+.hour-bar { position: relative; width: 100%; min-height: 1px; background: var(--accent); border-radius: 3px 3px 0 0; }
+.hour-col.peak .hour-bar { background: var(--warn); }
+.hour-value { position: absolute; top: -16px; left: 50%; transform: translateX(-50%); font-size: 11px; font-weight: 600; color: var(--warn); white-space: nowrap; }
+.hour-label { height: 14px; margin-top: 4px; font-size: 10px; line-height: 14px; text-align: center; color: var(--muted); }
+
+/* ---------------------------------------------------------------- 文章页 */
+
+/* 标题过长时省略号截断；完整文本在 <a title> 里，悬停可见。 */
+.posts-table td:first-child > a { display: block; max-width: 360px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 操作列只有一个按钮，别让「补全」被判成可换行 */
+.posts-table td:last-child { white-space: nowrap; }
+.copy-url { padding: 2px 8px; font-size: 11px; }
+
+/* 复选框自己不该吃 label 的 120px 最小宽度（否则勾选框和文字离得很远） */
+label.checkbox input { min-width: 0; width: auto; }
+
+/* 总览多了「渠道健康」后是四张卡：1280 宽下照样排一行 */
+#view-status .grid.panels { grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); }
+
+/* ---------------------------------------------------------------- 窄屏（<=900px） */
+
+@media (max-width: 900px) {
+  nav { gap: 6px; padding: 6px 10px; }
+  nav .nav-group { gap: 4px; }
+  nav .ops { margin-left: 0; }
+  nav button { padding: 9px 12px; }  /* 触屏也点得到 */
+  main { padding: 12px; }
+  .page-heading { flex-direction: column; align-items: stretch; }
+  .page-heading > button { align-self: flex-start; }
+  .grid.metrics { grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); }
+  .grid.panels, #view-status .grid.panels { grid-template-columns: 1fr; }
+  .health-banner { padding: 8px 10px; font-size: 12px; }
+  .health-banner ul { padding-left: 16px; }
+  .facts { grid-template-columns: 110px 1fr; }
+  /* 列多的表不硬挤，交给容器横向滚动 */
+  .table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+  .table-wrap table { min-width: 640px; }
+  .table-wrap table.posts-table { min-width: 720px; }
+  .posts-table td:first-child > a { max-width: 220px; }
+  #test-form { max-width: none; grid-template-columns: 1fr; }
+  #test-preview { max-height: none; }
+  .hour-bars { min-width: 520px; }
+}
