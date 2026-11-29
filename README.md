@@ -513,6 +513,7 @@ local-server/
 │   │   ├── store.py      # activity 表读写、状态/类型标签
 │   │   ├── ingest.py     # 安全阀、全量快照、状态记录
 │   │   └── cli.py        # --once / --loop / --status / --dump
+│   ├── single_instance.py # 文件锁：同一台机器只允许一个 supervisor
 │   ├── watchdog.py       # 运行自检（静默停摆检测 + 告警去重）
 │   ├── testfeed.py       # 联调测试数据面（/v1/test/*，正文 Markdown 落库）
 │   ├── api.py            # /v1 接口与错误处理
@@ -538,7 +539,7 @@ local-server/
 │   ├── fetch_avatars.py  # 一次性抓账号头像（官网 favicon / 微信头像）
 │   ├── repair_urls.py    # 回填微信长链的 chksm
 │   └── check_*/e2e_*     # 过程脚本（多数已过期，见下）
-├── tests/                # pytest（407 个）
+├── tests/                # pytest（413 个）
 ├── docs/
 ├── data/                 # 运行时（info.db / credentials.json / login-qr.png / avatars）
 ├── logs/                 # supervisor.log(UTF-8) / sync.log、hdusite.log(GBK)
@@ -573,6 +574,10 @@ local-server/
    ```powershell
    .\.venv\Scripts\python run.py
    ```
+
+   > **同一时间只能跑一个**：`run.py` 启动时会独占 `data/supervisor.lock`，
+   > 第二个实例会直接打印「已经有一个 supervisor 在运行」并退出。
+   > 这是为了防止两个 natapp 抢同一条隧道（会报 `already_registered`）。
 
    只启动 HTTP 服务（调试用）：
 
@@ -672,7 +677,7 @@ access_token = "你的 Gitee token"
 .\.venv\Scripts\python -m pytest
 ```
 
-当前 **407 个测试全部通过**（2026-11-29，含二课、自检、联调测试渠道）。
+当前 **413 个测试全部通过**（2026-11-29，含二课、自检、联调测试渠道）。
 `pytest.ini` 里限定了 `testpaths = tests`，`external/wechrss` 的自带测试不会混进来。
 
 ## 日志

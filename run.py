@@ -18,6 +18,7 @@ from pathlib import Path
 
 from app.config import DEFAULT_CONFIG_PATH, PROJECT_ROOT, ConfigError, load_config
 from app.publisher import FilePublisher, GiteePublisher, Publisher
+from app.single_instance import InstanceLock
 from app.state import StateError, load_or_create_state
 from app.supervisor import Supervisor
 
@@ -85,6 +86,17 @@ def main() -> None:
 
     setup_logging(config.paths.log_dir)
 
+    # 单实例：同一个隧道只能有一个 natapp，双开会报 already_registered
+    # 并把后来者的整条链路停掉（2026-11-29 实测踩到）。
+    lock = InstanceLock(config.paths.data_dir / "supervisor.lock")
+    if not lock.acquire():
+        print("[infohelper] 已经有一个 supervisor 在运行，本次启动取消。")
+        print(f"  锁文件：{lock.path}")
+        print("  查看进程：Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" "
+              "| Where-Object { $_.CommandLine -like '*run.py*' }")
+        print("  如果确认没在跑（极少见），删掉锁文件再试。")
+        raise SystemExit(2)
+
     publisher = build_publisher(config)
     supervisor = Supervisor(
         config,
@@ -101,6 +113,7 @@ def main() -> None:
     finally:
         if isinstance(publisher, GiteePublisher):
             publisher.close()
+        lock.release()
 
 
 if __name__ == "__main__":

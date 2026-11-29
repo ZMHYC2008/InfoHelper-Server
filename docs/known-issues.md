@@ -3,10 +3,42 @@
 > 生成：2026-11-23。来源：两轮独立代码审计（不同模型交叉复核）+ 实测验证。
 > **2026-11-24 更新：前三项已修，见文末「已修复」。**
 > **2026-11-28 更新：新增「静默停摆」一条并已加自检，见下。**
+> **2026-11-29 更新：新增「already_registered 停掉整个 supervisor」，已加单实例锁。**
 >
 > **每条都标注了"是否已实测确认"**。标「潜在」的表示代码逻辑上不一致，
 > 但当前数据不触发；标「已确认」的表示有实测证据。
 > 本文只记录问题，**不包含修改**——改不改、先改哪个由人拍板。
+
+---
+
+## 2026-11-29：`already_registered` 把整个 supervisor 弄停了
+
+**现象**：13:53 日志里出现
+
+```text
+[ERROR] natapp 致命错误：{'status': 'error', 'phase': 'tunnel',
+  'reason': 'already_registered', 'fatal': 'false',
+  'msg': '已有相同隧道正在运行 http://w2da85be.natappfree.cc ...'}
+```
+
+紧接着 `停止 server / sync / hdusite / erke / admin`，看起来像服务崩了。
+
+**根因**：13:49 已经有一个 supervisor 在跑，13:53 又启动了一个。natapp 隧道
+按 authtoken 唯一，第二个拿不到就报 `already_registered`。而 `fatal` 解析是对的
+（`'false'` → False），是这个 reason **被列进了 `FATAL_REASONS`**，于是第二个实例
+把自己整条链路停了。第一个实例全程正常（`w2da85be` 在线、已发布）。
+
+**修法（两道防线）**：
+
+1. `run.py` 启动时独占 `data/supervisor.lock`（Windows 字节锁，进程退出自动释放），
+   第二个实例打印提示后直接退出——从源头上不再出现"两个 supervisor"；
+2. `already_registered` 从 `FATAL_REASONS` 移除，单独按"隧道被占用"处理：
+   **不停止服务**，继续按 1→60 秒退避重试，日志限流（第 1 次和之后每 10 次），
+   并给出清理残留进程的命令。本机 127.0.0.1 与控制台不受影响。
+
+**验证**：`tests/test_single_instance.py`（6 个用例）锁住「锁互斥/脏锁文件可恢复/
+冲突不停服务/日志限流/fatal 仍然停」。线上：重启后再启第二个 `run.py`，
+输出「已经有一个 supervisor 在运行」并退出，第一个的 natapp 不受影响。
 
 ---
 

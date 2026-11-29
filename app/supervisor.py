@@ -59,8 +59,11 @@ FATAL_REASONS = {
     "tunnel_expired",
     "arrears",
     "trial_ended",
-    "already_registered",
 }
+
+# 隧道被另一个 natapp 占着：**不是**致命错误，重试即可（对方退出就能拿到）。
+# 正常情况被 run.py 的单实例锁挡住了，只有残留进程才会走到这里。
+TUNNEL_CONFLICT_REASONS = {"already_registered"}
 
 
 def build_document(api_base: str) -> dict:
@@ -214,6 +217,9 @@ class Supervisor:
 
         # 运行自检：发现「渠道静默停摆」并写日志（控制台另有一条红条）
         self.watchdog_task: asyncio.Task | None = None
+
+        # 「隧道被占用」连续出现多少次（在线后清零），用于日志限流
+        self._tunnel_conflicts = 0
 
         # AI 标注**不在服务端做** —— 用用户自己的 DeepSeek key 在客户端跑。
         # 服务端只提供文章来源与告知。见 docs/architecture-correction.md。
@@ -731,6 +737,7 @@ class Supervisor:
         )
 
         if status.status == "online" and status.forwarding:
+            self._tunnel_conflicts = 0
             self._schedule_publish(status.forwarding)
             return
 
@@ -741,6 +748,24 @@ class Supervisor:
                 logger.error("natapp 致命错误：%s", status.values)
                 self.shutdown_event.set()
                 self._terminate_natapp()
+                return
+
+            if reason in TUNNEL_CONFLICT_REASONS:
+                # 不致命：对方（残留进程）退出后就能拿到隧道，所以继续重试。
+                # 每分钟重试一次，日志限流避免刷屏。
+                self._tunnel_conflicts += 1
+                if self._tunnel_conflicts == 1 or self._tunnel_conflicts % 10 == 0:
+                    logger.error(
+                        "natapp 隧道被占用（already_registered，第 %d 次）："
+                        "另一个 natapp 正在使用同一隧道，公网入口暂时不可用；"
+                        "本机 127.0.0.1 与控制台不受影响。"
+                        "若确认是残留进程，执行："
+                        "Get-CimInstance Win32_Process -Filter \"Name='natapp.exe'\" | "
+                        "Where-Object { $_.CommandLine -like '*local-server*' } | "
+                        "ForEach-Object { Stop-Process -Id $_.ProcessId -Force }",
+                        self._tunnel_conflicts,
+                    )
+                return
 
     def _terminate_natapp(self) -> None:
         proc = self.natapp_proc

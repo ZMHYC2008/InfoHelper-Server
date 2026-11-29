@@ -56,7 +56,8 @@ Gitee 公告栏 endpoint.json（AES-256-GCM，只放 api_base）
 
 **服务端骨架（阶段 1–4）**
 
-- `run.py`：唯一启动入口。
+- `run.py`：唯一启动入口（启动时独占 `data/supervisor.lock`，重复启动直接退出）。
+- `app/single_instance.py`：上面那把文件锁。
 - `app/config.py`：TOML 配置（`[server] [natapp] [gitee] [wechrss] [seal] [client] [security] [site] [paths] [hdusite]`）。
 - `app/supervisor.py`：进程编排、natapp 解析、公网校验、Gitee 发布。
 - `app/natapp_parser.py` / `app/publisher.py` / `app/crypto.py` / `app/state.py`。
@@ -195,7 +196,7 @@ item 结构（`/v1/posts`）：
   和 `hdu-news` 的 3 条页脚导航（领导信箱/微信公众号/省国防科工办）。
   现在**代码注册表与数据库完全一致**，没有 0 篇文章的 site account。
 - 微信内化完成：`app/wechat/` + `app/sync.py`，wechrss 进程/DB/ingest/enrich 全部移除。
-- 测试：**407 passed**（2026-11-29）。
+- 测试：**413 passed**（2026-11-29）。
 - **服务状态（2026-11-28 23:05）**：已按计划重启并部署到 `HEAD`。
   `healthz` 200、控制台 200、natapp `online`（`http://d8be88b8.natappfree.cc`，
   地址未变化，未重新发布）。22:17 那次是手动停机（控制台窗口关闭，
