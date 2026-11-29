@@ -162,6 +162,31 @@ def _dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
     return dict(row) if row is not None else None
 
 
+def hourly_requests(
+    conn: sqlite3.Connection, *, now: datetime, hours: int = 24
+) -> list[dict[str, Any]]:
+    """最近 N 小时每小时的请求数；没有请求的小时补 0，按时间升序。
+
+    `request_log.created_at` 固定是 `YYYY-MM-DDTHH:MM:SS+08:00`（见 `db.now_iso`），
+    所以按前 13 个字符 `YYYY-MM-DDTHH` 分桶就行，不依赖 SQLite 的日期函数。
+    最后一个桶永远是当前这个小时，图表才不会因为整点没到而空洞。
+    """
+
+    start = now.replace(minute=0, second=0, microsecond=0) - timedelta(hours=hours - 1)
+    rows = conn.execute(
+        "SELECT substr(created_at, 1, 13) AS bucket, COUNT(*) AS n "
+        "FROM request_log WHERE created_at >= ? GROUP BY bucket",
+        (start.isoformat(timespec="seconds"),),
+    ).fetchall()
+    counts = {row["bucket"]: row["n"] for row in rows}
+    buckets: list[dict[str, Any]] = []
+    for index in range(hours):
+        hour = start + timedelta(hours=index)
+        key = hour.isoformat(timespec="seconds")[:13]
+        buckets.append({"hour": hour.isoformat(timespec="seconds"), "count": counts.get(key, 0)})
+    return buckets
+
+
 def _enrich_row(
     config: AppConfig, row: sqlite3.Row
 ) -> tuple[str | None, str | None, str | None]:
@@ -1061,6 +1086,8 @@ def create_admin_app(config: AppConfig) -> FastAPI:
                 "by_status": by_status,
                 "by_path": by_path,
                 "top_ips": top_ips,
+                # 图表固定看最近 24 小时，与上面的 hours 统计窗口无关
+                "by_hour": hourly_requests(conn, now=datetime.now(CHINA_TZ)),
             }
         finally:
             conn.close()
