@@ -538,6 +538,7 @@ local-server/
 │   ├── request_stats.py  # 本机请求统计/封禁 CLI
 │   ├── fetch_avatars.py  # 一次性抓账号头像（官网 favicon / 微信头像）
 │   ├── repair_urls.py    # 回填微信长链的 chksm
+│   ├── backfill_url.py   # 给缺链接的文章补 url（401 会自动续期一次）
 │   └── check_*/e2e_*     # 过程脚本（多数已过期，见下）
 ├── tests/                # pytest（413 个）
 ├── docs/
@@ -620,6 +621,7 @@ v3 重构删掉了 `article.id` / `account.id` 和 `annotation` 表，**没有�
 | `tools/build_endpoint.py` / `seal.py` / `unseal.py` | ✅ 可用 |
 | `tools/fetch_avatars.py` | ✅ 可用 |
 | `tools/repair_urls.py` | ✅ 可用 |
+| `tools/backfill_url.py` | ✅ 可用（补缺链接；登录失效会续期一次再试） |
 | `tools/check_cover.py` / `check_extract.py` / `test_wechat_fetch.py` | ✅ 可用 |
 | `client/resolver.py` | ✅ 可用（模块级直接跑完整链路，没有 `--help`） |
 | `client/terminal.py` | ⚠️ 能连上但**本地记录失效**：还按 `account` / `article_id` 取字段，服务端已改成 `account_key` / `article_key`，条目全落到 key `"None"` |
