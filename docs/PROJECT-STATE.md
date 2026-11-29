@@ -196,7 +196,7 @@ item 结构（`/v1/posts`）：
   和 `hdu-news` 的 3 条页脚导航（领导信箱/微信公众号/省国防科工办）。
   现在**代码注册表与数据库完全一致**，没有 0 篇文章的 site account。
 - 微信内化完成：`app/wechat/` + `app/sync.py`，wechrss 进程/DB/ingest/enrich 全部移除。
-- 测试：**413 passed**（2026-11-29）。
+- 测试：**415 passed**（2026-11-29）。
 - **服务状态（2026-11-28 23:05）**：已按计划重启并部署到 `HEAD`。
   `healthz` 200、控制台 200、natapp `online`（`http://d8be88b8.natappfree.cc`，
   地址未变化，未重新发布）。22:17 那次是手动停机（控制台窗口关闭，
@@ -223,9 +223,12 @@ item 结构（`/v1/posts`）：
   `data/avatars/`，DB/API 只存相对 URL；微信从文章页 `round_head_img` 提取，
   官网从 favicon（19 个学院 + 3 个校级，其他域名 404 时走首页 `<link rel=icon>`）。
 - **控制台**（`http://127.0.0.1:8001/`）：总览 / 账号 / 文章 / 抓取与登录 /
-  设置 / 请求治理 / 日志 / 配置；全局周期与禁止时段在「设置」，
+  设置 / 请求治理 / 日志 / 测试 / 配置；全局周期与禁止时段在「设置」，
   每号周期/时段/下次抓取在「账号」；说明见
   [`account-scheduling.md`](account-scheduling.md)（控制台 `/docs/...` 可读）。
+  2026-11-29 增补：总览「渠道健康」卡片、日志级别/关键字过滤 + 5 秒自动刷新、
+  「按小时请求量」图（`/api/requests` 新增 `by_hour`，固定 24 格、空小时补 0）、
+  文章页复制链接、≤900px 窄屏适配。
 - **客户端契约**：契约文档在 **`AndroidAPP/docs/contracts/content.md`**（不在本仓库）；
   本仓库的 [`android-kmp-terminal-guide.md`](android-kmp-terminal-guide.md) 已于
   2026-11-24 **按真实 API 返回逐字段校对**（`account_key` 扁平化、`article_key` 两段式、
