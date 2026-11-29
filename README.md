@@ -194,6 +194,24 @@ curl "http://127.0.0.1/v1/activities/erke:<activityId>" -H "X-API-Key: <key>"
 
 字段与状态码见 [`docs/erke.md`](docs/erke.md)。
 
+### 联调测试：`/v1/test/*`
+
+给客户端开发用的假数据源：控制台「测试」页发一篇，接口**立刻**能读到；删掉就是重置。
+**不属于生产数据面**——不在 `/v1/accounts`、不进 `/v1/posts` 的 `stats`、不参与 `/v1/feed`。
+
+```powershell
+curl "http://127.0.0.1/v1/test/posts" -H "X-API-Key: <key>"
+curl "http://127.0.0.1/v1/test/body/test:1" -H "X-API-Key: <key>"
+```
+
+- `items` 全量返回（最多 200 条），按 `published_at` 倒序；没有游标、**没有「下次更新」字段**——
+  20 秒是客户端自己的轮询节奏；
+- `body_suffix` 是相对路径，返回 `text/markdown` 原文，客户端自己渲染；
+- 删除是重置手段（删 → 客户端重装 → 重发），**没有删除事件/墓碑**；
+- 重发一定是新 id（`test:<seq>` 自增不复用）。
+
+完整契约（给客户端开发的半页纸）见 [`docs/test-channel.md`](docs/test-channel.md)。
+
 ## 微信登录与同步（仅本机）
 
 扫码登录和手动同步**不通过 `/v1` 暴露**，在本机 CLI 或浏览器控制台执行。
@@ -391,7 +409,7 @@ log_retention_days = 30
 打开 <http://127.0.0.1:8001/>。`run.py` 的 supervisor 会自动拉起，日志 `logs/admin.log`。
 
 页面（前端 `web/`，原生 JS，无构建、无 CDN）：
-**总览 / 账号 / 文章 / 抓取与登录 / 设置 / 请求治理 / 日志 / 配置**。
+**总览 / 账号 / 文章 / 抓取与登录 / 设置 / 请求治理 / 日志 / 测试 / 配置**。
 
 - 「设置」放**微信**全局周期、微信禁止时段、**官网抓取周期**、**二课抓取周期与 token**、
   恢复默认、解除风控暂停；
@@ -496,6 +514,7 @@ local-server/
 │   │   ├── ingest.py     # 安全阀、全量快照、状态记录
 │   │   └── cli.py        # --once / --loop / --status / --dump
 │   ├── watchdog.py       # 运行自检（静默停摆检测 + 告警去重）
+│   ├── testfeed.py       # 联调测试数据面（/v1/test/*，正文 Markdown 落库）
 │   ├── api.py            # /v1 接口与错误处理
 │   ├── security.py       # 请求日志、限流、封禁
 │   ├── health.py         # FastAPI 应用、/healthz、/avatars
@@ -519,7 +538,7 @@ local-server/
 │   ├── fetch_avatars.py  # 一次性抓账号头像（官网 favicon / 微信头像）
 │   ├── repair_urls.py    # 回填微信长链的 chksm
 │   └── check_*/e2e_*     # 过程脚本（多数已过期，见下）
-├── tests/                # pytest（388 个）
+├── tests/                # pytest（407 个）
 ├── docs/
 ├── data/                 # 运行时（info.db / credentials.json / login-qr.png / avatars）
 ├── logs/                 # supervisor.log(UTF-8) / sync.log、hdusite.log(GBK)
@@ -653,7 +672,7 @@ access_token = "你的 Gitee token"
 .\.venv\Scripts\python -m pytest
 ```
 
-当前 **388 个测试全部通过**（2026-11-28，二课渠道 + 运行自检）。
+当前 **407 个测试全部通过**（2026-11-29，含二课、自检、联调测试渠道）。
 `pytest.ini` 里限定了 `testpaths = tests`，`external/wechrss` 的自带测试不会混进来。
 
 ## 日志

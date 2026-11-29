@@ -23,6 +23,7 @@
   <div class="nav-group ops">
     <button data-view="requests">请求治理</button>
     <button data-view="logs">日志</button>
+    <button data-view="test">测试</button>
     <button data-view="config">配置</button>
   </div>
 </nav>
@@ -150,6 +151,39 @@
   <section id="view-config">
     <div class="page-heading"><div><h2>配置</h2><p>只读查看启动配置中公开的字段；运行时调度策略请到「设置」。</p></div><button id="config-refresh">刷新</button></div>
     <article class="card"><pre id="config-output" class="log"></pre></article>
+  </section>
+  <section id="view-test">
+    <div class="page-heading"><div><h2>测试</h2><p>发布联调用的文章：不进账号列表，客户端打开测试模式才看得到。</p></div><button id="test-refresh">刷新</button></div>
+    <div class="grid panels">
+      <article class="card">
+        <h3>发布一条</h3>
+        <form id="test-form" class="fields">
+          <label>标题<input id="test-title" required maxlength="200" placeholder="例如：测试文章 #1"></label>
+          <label>摘要（留空自动取正文第一段）<input id="test-summary" maxlength="200" placeholder="可留空"></label>
+          <label>正文（Markdown）<textarea id="test-body-md" class="md-input" required placeholder="# 小标题&#10;&#10;第一段正文……&#10;&#10;第二段正文……"></textarea></label>
+          <label>发布时间（留空=现在）<input type="datetime-local" id="test-published"></label>
+          <div class="toolbar"><button class="primary" id="test-publish">发布</button></div>
+        </form>
+        <p class="message" id="test-message" role="status"></p>
+      </article>
+      <article class="card">
+        <h3>客户端怎么取</h3>
+        <p class="small">列表：<code>GET /v1/test/posts</code>（需要 <code>X-API-Key</code>）</p>
+        <p class="small">正文：<code>GET /v1/test/body/&lt;id&gt;</code>，返回 <code>text/markdown</code> 原文，拼在 <code>api_base</code> 后面即可。</p>
+        <p class="small">点「发布」立刻生效，服务端没有定时器；20 秒是客户端自己的轮询节奏。</p>
+        <p class="small">删除是重置手段：录制失败 → 删掉（或清空）→ 客户端重装 → 重新发布同一场。</p>
+      </article>
+    </div>
+    <article class="card">
+      <h3>已发布 <span id="test-count" class="small"></span></h3>
+      <div class="toolbar"><button type="button" class="danger" id="test-clear">清空全部</button></div>
+      <p class="message" id="test-list-message" role="status"></p>
+      <div class="table-wrap"><table>
+        <thead><tr><th>ID</th><th>标题</th><th>摘要</th><th>发布时间</th><th>操作</th></tr></thead>
+        <tbody id="test-rows"></tbody>
+      </table></div>
+      <pre id="test-preview" class="log" hidden></pre>
+    </article>
   </section>
 </main>
 </body>

@@ -182,3 +182,16 @@ a { color: var(--accent); }
 
 .health-banner ul { margin: 6px 0 0; padding-left: 20px; }
 .health-banner li.warning { color: var(--warn); }
+
+/* 测试页的 Markdown 输入框：等宽字体、默认高一点 */
+.md-input {
+  width: 100%;
+  min-height: 200px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  font-family: ui-monospace, Consolas, "SFMono-Regular", monospace;
+  font-size: 13px;
+  line-height: 1.6;
+  resize: vertical;
+}

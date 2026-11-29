@@ -1,6 +1,6 @@
 # InfoHelper 项目状态（压缩版）
 
-> 更新：2026-11-28（新增二课渠道说明 + 运行自检 + 数据/测试数校正）
+> 更新：2026-11-29（新增联调测试渠道 `/v1/test/*`；此前 11-28 加的二课说明与运行自检仍在）
 > 用途：上下文压缩后的交接文档。新会话**先读这份**，再按需读
 > [`known-issues.md`](known-issues.md) → [`responsibilities.md`](responsibilities.md)
 > → [`hdusite.md`](hdusite.md)。
@@ -159,6 +159,8 @@ request_log(...) / ip_ban(...)               -- 阶段 4，不变
 | GET | `/v1/sources` | 官网 19 个部门（3 校级 + 16 学院）清单 |
 | GET | `/v1/activities` | 二课活动**全集**（`stale` 表示上一轮没抓成功），结束即删 |
 | GET | `/v1/activities/{activity_key}` | 单条二课活动（含活动介绍全文） |
+| GET | `/v1/test/posts` | **联调专用**：控制台发布的测试文章全集（最多 200 条） |
+| GET | `/v1/test/body/{id}` | **联调专用**：测试正文，`text/markdown` 原文 |
 
 item 结构（`/v1/posts`）：
 
@@ -193,7 +195,7 @@ item 结构（`/v1/posts`）：
   和 `hdu-news` 的 3 条页脚导航（领导信箱/微信公众号/省国防科工办）。
   现在**代码注册表与数据库完全一致**，没有 0 篇文章的 site account。
 - 微信内化完成：`app/wechat/` + `app/sync.py`，wechrss 进程/DB/ingest/enrich 全部移除。
-- 测试：**388 passed**（2026-11-28）。
+- 测试：**407 passed**（2026-11-29）。
 - **服务状态（2026-11-28 23:05）**：已按计划重启并部署到 `HEAD`。
   `healthz` 200、控制台 200、natapp `online`（`http://d8be88b8.natappfree.cc`，
   地址未变化，未重新发布）。22:17 那次是手动停机（控制台窗口关闭，
@@ -360,6 +362,23 @@ wechrss 4.2.0 是完整 Flask 应用（Web UI + Scheduler + RSS/webhook/OPML/过
   `erke_last_success_at`（`_record` 且 `status=="ok"` 才写）。
   **没有心跳键 = 还没跑过 = 不报警**，避免刚部署就刷红。
 
+## 8.7 联调测试渠道（2026-11-29）
+
+给客户端开发用的假数据源，刻意**和生产数据面完全隔离**：
+
+- `app/testfeed.py` + 表 `test_article`（自增 `seq`，对外 id = `test:<seq>`）；
+- `GET /v1/test/posts`（全量、按发布时间倒序）与 `GET /v1/test/body/{id}`
+  （`text/markdown` 原文）；
+- 控制台「测试」页：标题 + 摘要（可留空自动截第一段）+ Markdown 正文 + 可选发布时间，
+  列表可「查看/删除」，另有「清空全部」；
+- **不**加 `account` 行、**不**进 `/v1/posts` 的 `stats`、**不**参与 `/v1/feed`；
+- 发布即生效（没有定时器）；20 秒是客户端轮询节奏，服务端不关心；
+- 删除 = 硬删（重置手段）：删 → 客户端重装 → 重发，**没有删除事件/墓碑**；
+- 重发一定是新 id（`seq` 自增不复用）；
+- **正文落库**（Markdown），全项目唯一例外；上限 200 条，超了删最旧。
+
+客户端契约见 [`test-channel.md`](test-channel.md)。
+
 ## 9. 常用命令
 
 ```powershell
@@ -510,6 +529,7 @@ supervisor 第 7 个子进程（`logs/erke.log`）、`[erke]` 配置段。
 - 服务 API 用 `X-API-Key`；控制台只绑回环、不经过 natapp。
 - 请求日志只记 IP/方法/路径/状态/耗时/account；不记 key、请求体、响应体。
 - 限流和封禁在 FastAPI 中间件；回环地址永不封禁。
-- 不抓微信正文；官网正文只用于截摘要，不落库。
+- 不抓微信正文；官网正文只用于截摘要，不落库
+  （**唯一例外**：`/v1/test/*` 的测试正文，见 §8.7）。
 - 微信读书接口慢速（默认 2s/请求），遇 401/429/风控暂停，不自动重试、不换号。
 - 演示项目：密钥硬编码可接受；泄露则整体换 token/口令/地址并重新发包。

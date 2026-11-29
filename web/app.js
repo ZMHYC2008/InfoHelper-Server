@@ -74,6 +74,7 @@ const renderers = {
   settings: loadSettings,
   requests: loadRequests,
   logs: loadLogs,
+  test: loadTestArticles,
   config: loadConfig,
 };
 
@@ -911,6 +912,110 @@ async function loadConfig() {
 
 $("#config-refresh")?.addEventListener("click", loadConfig);
 $("#status-refresh")?.addEventListener("click", refreshStatus);
+
+/* ---------------------------------------------------------------- 测试渠道 */
+
+/* 联调用的文章：发布即生效，不进账号列表、不进 /v1/posts 的统计。
+ * 删除是「重置」——录制失败后删掉、客户端重装、再发一次同一场。 */
+
+async function loadTestArticles() {
+  const tbody = $("#test-rows");
+  if (!tbody) return;
+  try {
+    const data = await api("/api/test/articles");
+    const items = data.items || [];
+    $("#test-count").textContent = `（${items.length} 条）`;
+    tbody.innerHTML = items.length
+      ? items
+          .map(
+            (item) => `<tr>
+              <td class="small">${esc(item.id)}</td>
+              <td>${esc(item.title)}</td>
+              <td class="small">${esc(item.summary)}</td>
+              <td class="small">${fmtDate(item.published_at)}</td>
+              <td><button type="button" data-test-view="${esc(item.id)}">查看</button>
+                  <button type="button" class="danger" data-test-del="${esc(item.id)}">删除</button></td>
+            </tr>`
+          )
+          .join("")
+      : `<tr><td colspan="5" class="small">还没有发布任何测试文章。</td></tr>`;
+  } catch (err) {
+    setMessage("#test-list-message", `加载失败：${err.message}`, true);
+  }
+}
+
+$("#test-form")?.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const button = $("#test-publish");
+  button.disabled = true;
+  setMessage("#test-message", "发布中…");
+  try {
+    const data = await api("/api/test/articles", {
+      method: "POST",
+      body: JSON.stringify({
+        title: $("#test-title").value,
+        body_md: $("#test-body-md").value,
+        summary: $("#test-summary").value || null,
+        published_at: $("#test-published").value || null,
+      }),
+    });
+    setMessage("#test-message", `已发布 ${data.item.id}（接口立刻可读）`);
+    $("#test-title").value = "";
+    $("#test-summary").value = "";
+    $("#test-body-md").value = "";
+    await loadTestArticles();
+  } catch (err) {
+    setMessage("#test-message", `发布失败：${err.message}`, true);
+  } finally {
+    button.disabled = false;
+  }
+});
+
+$("#test-rows")?.addEventListener("click", async (event) => {
+  const view = event.target.closest("[data-test-view]");
+  const del = event.target.closest("[data-test-del]");
+  const preview = $("#test-preview");
+
+  if (view) {
+    try {
+      const data = await api(`/api/test/articles/${encodeURIComponent(view.dataset.testView)}`);
+      preview.hidden = false;
+      preview.textContent =
+        `${data.item.title}\n${data.item.published_at}\n${"-".repeat(40)}\n${data.item.body_md}`;
+    } catch (err) {
+      setMessage("#test-list-message", `读取失败：${err.message}`, true);
+    }
+    return;
+  }
+
+  if (del) {
+    if (!confirm(`删除 ${del.dataset.testDel}？客户端需要重装才能重放这一场。`)) return;
+    try {
+      await api(`/api/test/articles/${encodeURIComponent(del.dataset.testDel)}`, {
+        method: "DELETE",
+      });
+      preview.hidden = true;
+      setMessage("#test-list-message", `已删除 ${del.dataset.testDel}`);
+      await loadTestArticles();
+    } catch (err) {
+      setMessage("#test-list-message", `删除失败：${err.message}`, true);
+    }
+  }
+});
+
+$("#test-clear")?.addEventListener("click", async () => {
+  if (!confirm("清空全部测试文章？这个操作不能撤销。")) return;
+  try {
+    const data = await api("/api/test/articles", { method: "DELETE" });
+    $("#test-preview").hidden = true;
+    setMessage("#test-list-message", `已清空 ${data.removed} 条`);
+    await loadTestArticles();
+  } catch (err) {
+    setMessage("#test-list-message", `清空失败：${err.message}`, true);
+  }
+});
+
+$("#test-refresh")?.addEventListener("click", loadTestArticles);
 
 /* ---------------------------------------------------------------- 初始 */
 

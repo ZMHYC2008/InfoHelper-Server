@@ -23,7 +23,7 @@ from typing import Any
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
 from app import watchdog
@@ -147,6 +147,15 @@ class BanIn(BaseModel):
     ip: str
     seconds: int = 3600
     reason: str = "manual"
+
+
+class TestPublishIn(BaseModel):
+    """控制台「测试」页发布一条联调文章。"""
+
+    title: str = Field(min_length=1, max_length=200)
+    body_md: str = Field(min_length=1)
+    summary: str | None = Field(default=None, max_length=200)
+    published_at: str | None = None
 
 
 def _dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
@@ -928,6 +937,85 @@ def create_admin_app(config: AppConfig) -> FastAPI:
             except (WeReadAuthError, FetcherError) as exc:
                 raise HTTPException(502, f"续期失败：{exc}") from exc
         return {"ok": True, **result}
+
+    # ---------------------------------------------------------------- 测试渠道
+
+    @app.get("/api/test/articles")
+    def test_list_articles() -> dict[str, Any]:
+        """联调文章列表（不含正文，正文走详情接口）。"""
+
+        from app.testfeed import list_articles
+
+        conn = connect(config.paths.db_file)
+        try:
+            items = list_articles(conn)
+        finally:
+            conn.close()
+        return {"ok": True, "count": len(items), "items": items}
+
+    @app.post("/api/test/articles")
+    def test_publish(body: TestPublishIn) -> dict[str, Any]:
+        """发布一条联调文章：发布即生效，`/v1/test/posts` 立刻能读到。"""
+
+        from app.testfeed import publish
+
+        conn = connect(config.paths.db_file)
+        try:
+            try:
+                item = publish(
+                    conn,
+                    title=body.title,
+                    body_md=body.body_md,
+                    summary=body.summary,
+                    published_at=body.published_at,
+                )
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
+        finally:
+            conn.close()
+        return {"ok": True, "item": item}
+
+    @app.get("/api/test/articles/{test_key}")
+    def test_article_detail(test_key: str) -> dict[str, Any]:
+        from app.testfeed import get_row, payload
+
+        conn = connect(config.paths.db_file)
+        try:
+            row = get_row(conn, test_key)
+            if row is None:
+                raise HTTPException(404, "没有这条测试文章")
+            return {
+                "ok": True,
+                "item": {**payload(row), "body_md": row["body_md"]},
+            }
+        finally:
+            conn.close()
+
+    @app.delete("/api/test/articles/{test_key}")
+    def test_delete_article(test_key: str) -> dict[str, Any]:
+        """删掉一条——录制失败后用它重置，客户端重装就能重放同一场。"""
+
+        from app.testfeed import delete_article
+
+        conn = connect(config.paths.db_file)
+        try:
+            removed = delete_article(conn, test_key)
+        finally:
+            conn.close()
+        if not removed:
+            raise HTTPException(404, "没有这条测试文章")
+        return {"ok": True, "removed": 1}
+
+    @app.delete("/api/test/articles")
+    def test_clear_articles() -> dict[str, Any]:
+        from app.testfeed import clear_all
+
+        conn = connect(config.paths.db_file)
+        try:
+            removed = clear_all(conn)
+        finally:
+            conn.close()
+        return {"ok": True, "removed": removed}
 
     # ---------------------------------------------------------------- 请求治理
 

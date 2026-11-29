@@ -11,6 +11,8 @@
 - `GET  /v1/sources`          可订阅单位清单
 - `GET  /v1/activities`       二课活动全集（报名中/即将开始/签到中…）
 - `GET  /v1/activities/{key}` 单条活动详情（含活动介绍全文）
+- `GET  /v1/test/posts`       **联调专用**：控制台里填的测试文章全集
+- `GET  /v1/test/body/{id}`   **联调专用**：测试文章正文（Markdown 原文）
 
 设计原则：
 - 读接口只访问本地 SQLite，不碰外部服务；写接口（注册公众号）才转发。
@@ -29,7 +31,7 @@ from typing import Any, Callable
 
 from fastapi import APIRouter, Depends, FastAPI, Header, Query, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel
 
 from app.config import AppConfig
@@ -706,5 +708,45 @@ def build_router(config: AppConfig) -> APIRouter:
             return {"ok": True, "activity": _activity_payload(row, with_body=True)}
         finally:
             conn.close()
+
+    # ---------------------------------------------------------------- 联调测试
+
+    @router.get("/v1/test/posts", dependencies=[auth])
+    def list_test_posts() -> dict[str, Any]:
+        """**联调专用**：控制台「测试」页发布过的文章全集。
+
+        和真实渠道完全隔离：不进 `/v1/accounts`、不进 `/v1/posts` 的 `stats`、
+        不参与 `/v1/feed`。发布即生效——没有游标、没有「下次更新」，
+        客户端按自己的节奏轮询即可。
+        """
+
+        from app.testfeed import list_articles
+
+        conn = connect(config.paths.db_file)
+        try:
+            items = list_articles(conn)
+            return {
+                "ok": True,
+                "mode": "test",
+                "count": len(items),
+                "items": items,
+            }
+        finally:
+            conn.close()
+
+    @router.get("/v1/test/body/{test_key}", dependencies=[auth])
+    def get_test_body(test_key: str) -> PlainTextResponse:
+        """**联调专用**：测试文章正文，Markdown 原文，客户端自己渲染。"""
+
+        from app.testfeed import body_text
+
+        conn = connect(config.paths.db_file)
+        try:
+            text = body_text(conn, test_key)
+        finally:
+            conn.close()
+        if text is None:
+            raise ApiError(404, "not_found", "没有这条测试文章（可能已被删除）")
+        return PlainTextResponse(text, media_type="text/markdown; charset=utf-8")
 
     return router

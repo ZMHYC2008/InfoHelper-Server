@@ -140,6 +140,21 @@ CREATE TABLE IF NOT EXISTS activity (
 );
 CREATE INDEX IF NOT EXISTS idx_activity_created ON activity(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_activity_start ON activity(start_at);
+
+-- 客户端联调用的测试数据（`/v1/test/*`），和 account/article/feed 完全无关：
+-- 不进账号列表、不进 /v1/posts 的 stats、不参与 /v1/feed 聚合。
+-- 正文是 Markdown 原文（客户端自己渲染），也是全项目唯一一处「正文落库」。
+CREATE TABLE IF NOT EXISTS test_article (
+    -- 自增；对外 id 是 "test:<seq>"。删除后不复用，重发一定是新 id。
+    seq          INTEGER PRIMARY KEY AUTOINCREMENT,
+    title        TEXT NOT NULL,
+    summary      TEXT NOT NULL DEFAULT '',
+    body_md      TEXT NOT NULL,
+    published_at TEXT NOT NULL,
+    created_at   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_test_article_published
+    ON test_article(published_at DESC, seq DESC);
 """
 
 
