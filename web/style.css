@@ -168,7 +168,7 @@ a { color: var(--accent); }
   nav .ops { margin-left: 0; }
 }
 
-/* ÔËĞĞ×Ô¼ìºìÌõ£ºÖ»ÔÚÓĞÇşµÀ¾²Ä¬Í£°ÚÊ±³öÏÖ£¬ºáÔÚÒ³Ãæ×îÉÏÃæ¡£ */
+/* è¿è¡Œè‡ªæ£€çº¢æ¡ï¼šåªåœ¨æœ‰æ¸ é“é™é»˜åœæ‘†æ—¶å‡ºç°ï¼Œæ¨ªåœ¨é¡µé¢æœ€ä¸Šé¢ã€‚ */
 .health-banner {
   margin: 0 0 16px;
   padding: 10px 14px;
@@ -183,7 +183,7 @@ a { color: var(--accent); }
 .health-banner ul { margin: 6px 0 0; padding-left: 20px; }
 .health-banner li.warning { color: var(--warn); }
 
-/* ²âÊÔÒ³µÄ Markdown ÊäÈë¿ò£ºµÈ¿í×ÖÌå¡¢Ä¬ÈÏ¸ßÒ»µã */
+/* æµ‹è¯•é¡µçš„ Markdown è¾“å…¥æ¡†ï¼šç­‰å®½å­—ä½“ã€é»˜è®¤é«˜ä¸€ç‚¹ */
 .md-input {
   width: 100%;
   min-height: 200px;

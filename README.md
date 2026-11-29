@@ -62,7 +62,9 @@
 
 **抓取节奏**（不是「30 秒轮询」）：微信 worker 每 **60 秒**只做一次**本地**到期检查，
 到点的号才发出站请求；每个号的默认周期是 **360 分钟**
-（`[sync].default_interval_minutes`）。详见 [`docs/account-scheduling.md`](docs/account-scheduling.md)。
+（`[sync].default_interval_minutes`）。成功一轮后每号会在 **0~5 分钟**内错峰
+（按账号固定偏移），避免 8 个号同一分钟齐发。详见
+[`docs/account-scheduling.md`](docs/account-scheduling.md)。
 
 账号状态：微信侧登录失效/风控会写进 `app_meta.account_issue` 和
 `app_meta.risk_pause_until`（epoch 秒）；重新登录用
@@ -544,7 +546,7 @@ local-server/
 │   ├── repair_urls.py    # 回填微信长链的 chksm
 │   ├── backfill_url.py   # 给缺链接的文章补 url（401 会自动续期一次）
 │   └── check_*/e2e_*     # 过程脚本（多数已过期，见下）
-├── tests/                # pytest（415 个）
+├── tests/                # pytest（418 个）
 ├── docs/
 ├── data/                 # 运行时（info.db / credentials.json / login-qr.png / avatars）
 ├── logs/                 # supervisor.log(UTF-8) / sync.log、hdusite.log(GBK)
@@ -683,7 +685,7 @@ access_token = "你的 Gitee token"
 .\.venv\Scripts\python -m pytest
 ```
 
-当前 **415 个测试全部通过**（2026-11-29，含二课、自检、联调测试渠道）。
+当前 **418 个测试全部通过**（2026-11-29，含二课、自检、联调测试渠道）。
 `pytest.ini` 里限定了 `testpaths = tests`，`external/wechrss` 的自带测试不会混进来。
 
 ## 日志

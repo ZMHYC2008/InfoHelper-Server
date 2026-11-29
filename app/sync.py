@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import logging
 import threading
 import time
@@ -469,8 +470,31 @@ def effective_quiet(config: AppConfig, row, *, defaults=None) -> str:
     return (row["quiet_hours"] or "").strip() or (defaults or read_sync_defaults(config))[1]
 
 
+# 成功一轮后，把「下次抓取」按账号散开的最大秒数。
+#
+# 为什么需要：8 个号的周期都是 360 分钟时，`run_once` 在同一分钟内依次抓完，
+# 于是 `next_sync_at` 全落在同一分钟，六个小时后又是一次 8 连发。
+# 2026-11-29 一天内三次 `-2041`，怀疑和这种瞬时集中有关（8 个列表请求
+# 在 16 秒内打完）。散开 0~5 分钟能把并发压到 1~2 个。
+JITTER_WINDOW_SECONDS = 300
+
+
+def schedule_jitter(account_key: str, window: int = JITTER_WINDOW_SECONDS) -> int:
+    """按账号算一个**稳定**的错峰偏移（秒）。
+
+    用 md5 当种子而不是 random：
+    - 同一个号每次算出来一样，重启/重算不会重新洗牌；
+    - 不同号落在窗口内不同位置，天然散开。
+    """
+
+    if window <= 0:
+        return 0
+    digest = hashlib.md5(str(account_key).encode("utf-8")).hexdigest()
+    return int(digest[:8], 16) % int(window)
+
+
 def compute_next_at(config: AppConfig, row, *, status: str) -> str:
-    """按“抓取更新机制”算出下次时间：状态 + 周期 + 禁止时段。"""
+    """按“抓取更新机制”算出下次时间：状态 + 周期 + 禁止时段 + 账号错峰。"""
 
     now = datetime.now(CHINA_TZ)
     defaults = read_sync_defaults(config)
@@ -482,6 +506,8 @@ def compute_next_at(config: AppConfig, row, *, status: str) -> str:
         base = now + timedelta(minutes=15)
     else:
         base = now + timedelta(minutes=effective_interval(config, row, defaults=defaults))
+        # 只在「正常成功」这条路上错峰：失败后的重试本来就该尽快，不该再拖。
+        base += timedelta(seconds=schedule_jitter(row["account_key"]))
     quiet = effective_quiet(config, row, defaults=defaults)
     return _shift_out_of_quiet(base, quiet).isoformat(timespec="seconds")
 

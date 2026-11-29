@@ -819,3 +819,51 @@ def test_refresh_credentials_propagates_auth_error(tmp_path: Path, monkeypatch) 
 
     with pytest.raises(WeReadAuthError):
         sync.refresh_credentials(config)
+
+
+# ---------------------------------------------------------------- 错峰
+
+def test_schedule_jitter_is_stable_and_spread() -> None:
+    """同一个号每次算出来一样；8 个号不要挤在少数几个点上。"""
+
+    from app.sync import JITTER_WINDOW_SECONDS, schedule_jitter
+
+    first = schedule_jitter("MP_WXS_3073501248")
+    assert first == schedule_jitter("MP_WXS_3073501248")
+    assert 0 <= first < JITTER_WINDOW_SECONDS
+
+    values = {schedule_jitter(f"MP_WXS_{index}") for index in range(8)}
+    assert len(values) >= 6
+
+
+def test_compute_next_at_spreads_accounts(tmp_path: Path) -> None:
+    """8 个号同一批抓完后，下次时间不应该落在同一分钟。"""
+
+    from datetime import datetime
+
+    config = make_config(tmp_path)
+    dbmod.init_db(config.paths.db_file)
+    rows = [
+        {"account_key": f"MP_WXS_{index}", "sync_interval_minutes": 0, "quiet_hours": ""}
+        for index in range(8)
+    ]
+    times = [sync.compute_next_at(config, row, status="ok") for row in rows]
+    parsed = [datetime.fromisoformat(value) for value in times]
+
+    assert len(set(times)) > 1, times
+    span = (max(parsed) - min(parsed)).total_seconds()
+    assert 0 < span <= 300
+
+
+def test_failure_paths_are_not_delayed(tmp_path: Path) -> None:
+    """失败重试要尽快，不该被错峰拖后。"""
+
+    from datetime import datetime, timedelta
+
+    config = make_config(tmp_path)
+    dbmod.init_db(config.paths.db_file)
+    row = {"account_key": "MP_WXS_1", "sync_interval_minutes": 0, "quiet_hours": ""}
+
+    before = datetime.now(sync.CHINA_TZ)
+    value = datetime.fromisoformat(sync.compute_next_at(config, row, status="error"))
+    assert value - before <= timedelta(minutes=15, seconds=5)

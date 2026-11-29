@@ -196,7 +196,7 @@ item 结构（`/v1/posts`）：
   和 `hdu-news` 的 3 条页脚导航（领导信箱/微信公众号/省国防科工办）。
   现在**代码注册表与数据库完全一致**，没有 0 篇文章的 site account。
 - 微信内化完成：`app/wechat/` + `app/sync.py`，wechrss 进程/DB/ingest/enrich 全部移除。
-- 测试：**415 passed**（2026-11-29）。
+- 测试：**418 passed**（2026-11-29）。
 - **服务状态（2026-11-28 23:05）**：已按计划重启并部署到 `HEAD`。
   `healthz` 200、控制台 200、natapp `online`（`http://d8be88b8.natappfree.cc`，
   地址未变化，未重新发布）。22:17 那次是手动停机（控制台窗口关闭，
@@ -237,6 +237,10 @@ item 结构（`/v1/posts`）：
 - **抓取控制（v3）**：账号 `next_sync_at` + `sync_interval_minutes` +
   `quiet_hours`；0/空表示继承全局 `[sync]` 默认（周期 360、时段空）。
   `run_forever` 每 60s 只做本地到期检查，只同步 due 的号；官网走独立 worker。
+- **账号错峰（2026-11-29）**：成功一轮后，每个号的 `next_sync_at` 额外加
+  `md5(account_key) % 300` 秒的固定偏移，避免 8 个号同一分钟齐发
+  （当天三次 `-2041` 后加的）。失败重试路径不加偏移。见
+  [`account-scheduling.md`](account-scheduling.md) §3。
 - **微信风控（2026-11-23）**：根因分析见
   [`archive/wechat-risk-analysis.md`](archive/wechat-risk-analysis.md)（结论仍成立，
   但对代码现状的描述已过期）。
